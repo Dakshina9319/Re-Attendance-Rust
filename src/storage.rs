@@ -240,6 +240,7 @@ pub fn seed_users(path: &str) {
         return;
     }
     let defaults = vec![
+        ("U_DAKSH", "dakshinamurthy.23tt@kct.ac.in", "Dakshinamurthy", "super_admin", "Management Team", "Daksh@123"),
         ("U001", "mentor@kct.edu", "Dr. Anita Rao", "mentor", "Bioscience Research Circle", "mentor123"),
         ("U002", "lead@kct.edu", "Rahul Mehta", "lead", "Textile Research Circle", "lead123"),
         ("U003", "intern@kct.edu", "Sneha Iyer", "research intern", "Bioscience Research Circle", "intern123"),
