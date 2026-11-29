@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Download Ré Certificate</title>
+  <style>
+    body { font-family: -apple-system, sans-serif; padding: 24px; line-height: 1.5; color: #1e293b; background: #f8fafc; }
+    .card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1); max-width: 480px; margin: 0 auto; }
+    h2 { margin-top: 0; color: #0f172a; }
+    .btn { display: block; text-align: center; background: #0070f3; color: white; padding: 14px 18px; border-radius: 8px; text-decoration: none; font-weight: 600; margin: 12px 0; font-size: 16px; }
+    .btn-alt { background: #334155; }
+    ol { padding-left: 20px; font-size: 14px; color: #475569; }
+    li { margin-bottom: 8px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>🔒 Install Ré Root Certificate</h2>
+    <p>This enables biometric / fingerprint / Face ID verification on the attendance portal.</p>
+    
+    <a href="/re-ca.cer" download="re-ca.cer" class="btn">⬇️ Download Certificate (.cer)</a>
+    <a href="/re-ca.der" download="re-ca.der" class="btn btn-alt">⬇️ Download Certificate (.der / binary)</a>
+    <a href="/re-local-ca.crt" download="re-local-ca.crt" class="btn btn-alt">⬇️ Download Certificate (.crt)</a>
+
+    <h3>Next Steps on Phone:</h3>
+    <ol>
+      <li>Tap the blue <b>Download Certificate</b> button above.</li>
+      <li>Open your phone's <b>Settings</b>.</li>
+      <li>Search for <b>"CA certificate"</b> or go to <b>Security → More security settings → Encryption & credentials → Install a certificate → CA certificate</b>.</li>
+      <li>Tap <i>"Install anyway"</i> if prompted, then pick the downloaded <code>re-ca.cer</code> file.</li>
+      <li>Once installed, open <a href="/"><b>Ré Attendance Portal</b></a> and fingerprint / Face ID will work!</li>
+    </ol>
+  </div>
+</body>
+</html>
