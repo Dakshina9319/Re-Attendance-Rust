@@ -76,6 +76,19 @@ Super Admin can upload an `.xlsx` file from **Super Admin → Upload User Databa
 
 ---
 
+## Deploy Frontend to Netlify (HTTPS)
+
+Netlify automatically serves the frontend over **HTTPS** (`https://<your-site>.netlify.app`) using [netlify.toml](netlify.toml):
+
+1. In [Netlify](https://app.netlify.com), click **Add new site → Import an existing project** and select **`Dakshina9319/Re-Attendance-Rust`**.
+2. Netlify reads `netlify.toml` automatically (`base = "frontend"`, `command = "npm run build"`, `publish = "dist"`).
+3. Connect the **Rust backend** (running on a persistent server/VPS or campus machine):
+   - **Recommended (same-origin proxy):** Uncomment the `/api/*` redirect in `netlify.toml` with your Rust backend's HTTPS URL (for example, a Cloudflare Tunnel or VPS domain) so session cookies work on all browsers including iOS/Safari.
+   - Run the Rust backend with `CORS_ORIGIN=https://<your-site>.netlify.app` (and `COOKIE_SECURE=true` if terminating HTTPS directly).
+   - Once deployed, log in as **Super Admin** to upload your `.xlsx` user database and configure **Attendance WiFi Settings**.
+
+---
+
 ## Ownership & License
 
 © 2026 **Texiclo - Fine Solution**. All rights reserved.
