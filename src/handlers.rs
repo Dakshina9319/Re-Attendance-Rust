@@ -167,6 +167,8 @@ pub struct EditUserBody {
 #[derive(Deserialize)]
 pub struct WifiToggleBody {
     enabled: Option<bool>,
+    wifi_name: Option<String>,
+    wifi_subnets: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -383,7 +385,7 @@ pub async fn mark_attendance(
     }
 
     let ip = client_ip(&addr);
-    let in_subnet = in_wifi(&ip, &state.wifi_subnets);
+    let default_subnets = state.wifi_subnets.clone();
     let p = state.excel_path.clone();
     let uid_c = sess.user_id.clone();
     let cooldown = state.cooldown_seconds;
@@ -393,8 +395,9 @@ pub async fn mark_attendance(
         let mut book = storage::open_workbook(&p);
 
         // 1. WiFi gate
-        if storage::is_wifi_gate_enabled_in_book(&book) && !in_subnet {
-            return Err((StatusCode::FORBIDDEN, json!({"error": "KI Re WiFi is required to check in and check out."})));
+        let (wifi_enabled, wifi_name, allowed_subnets) = storage::get_wifi_config_in_book(&book, &default_subnets);
+        if wifi_enabled && !in_wifi(&ip, &allowed_subnets) {
+            return Err((StatusCode::FORBIDDEN, json!({"error": format!("{} is required to check in and check out.", wifi_name)})));
         }
 
         // 2. Password identity verification
@@ -457,9 +460,12 @@ pub async fn my_attendance(
     };
     let path = state.excel_path.clone();
     let uid = sess.user_id.clone();
+    let default_subnets = state.wifi_subnets.clone();
     let _guard = state.excel_lock.lock().await;
     let result = tokio::task::spawn_blocking(move || {
-        let mut rows = storage::read_rows(&path, "Attendance");
+        let book = storage::open_workbook(&path);
+        let (wifi_enabled, wifi_name, _) = storage::get_wifi_config_in_book(&book, &default_subnets);
+        let mut rows = storage::read_rows_from_book(&book, "Attendance");
         rows.retain(|r| r.get("user_id").map(|s| s.as_str()) == Some(&uid));
         rows.sort_by(|a, b| {
             let ta = a.get("timestamp").cloned().unwrap_or_default();
@@ -467,9 +473,14 @@ pub async fn my_attendance(
             tb.cmp(&ta)
         });
         let status = current_status_from_rows(&rows, &uid);
-        (rows, status)
+        (rows, status, wifi_name, wifi_enabled)
     }).await.unwrap();
-    (StatusCode::OK, Json(json!({"records": result.0, "current_status": result.1}))).into_response()
+    (StatusCode::OK, Json(json!({
+        "records": result.0,
+        "current_status": result.1,
+        "wifi_name": result.2,
+        "wifi_gate_enabled": result.3,
+    }))).into_response()
 }
 
 pub async fn all_attendance(
@@ -888,15 +899,29 @@ pub async fn import_users(
 
 pub async fn get_config(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     cookies: Cookies,
 ) -> impl IntoResponse {
     if let Err(e) = require_super_admin(&cookies, &state).await { return e.into_response(); }
     let path = state.excel_path.clone();
+    let default_subnets = state.wifi_subnets.clone();
+    let detected_subnet = match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            format!("{}.{}.{}.0/24", o[0], o[1], o[2])
+        }
+        std::net::IpAddr::V6(v6) => format!("{}/64", v6),
+    };
     let _guard = state.excel_lock.lock().await;
-    let wifi = tokio::task::spawn_blocking(move || storage::is_wifi_gate_enabled(&path)).await.unwrap();
+    let (wifi_enabled, wifi_name, subnets) = tokio::task::spawn_blocking(move || {
+        let book = storage::open_workbook(&path);
+        storage::get_wifi_config_in_book(&book, &default_subnets)
+    }).await.unwrap();
     (StatusCode::OK, Json(json!({
-        "wifi_gate_enabled": wifi,
-        "wifi_subnets": state.wifi_subnets.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        "wifi_gate_enabled": wifi_enabled,
+        "wifi_name": wifi_name,
+        "wifi_subnets": subnets.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        "detected_subnet": detected_subnet,
         "circles": state.circles,
         "roles": state.all_roles.iter().collect::<Vec<_>>(),
     }))).into_response()
@@ -912,18 +937,43 @@ pub async fn toggle_wifi(
         Ok(s) => s,
         Err(e) => return e.into_response(),
     };
-    let enabled = body.enabled.unwrap_or(true);
+    let parsed_subnets: Option<Vec<String>> = match body.wifi_subnets {
+        Some(list) => {
+            let mut valid = Vec::new();
+            for item in list {
+                let s = item.trim().to_string();
+                if s.is_empty() { continue; }
+                if s.parse::<ipnet::IpNet>().is_err() {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("Invalid network CIDR: {}", s)}))).into_response();
+                }
+                valid.push(s);
+            }
+            Some(valid)
+        }
+        None => None,
+    };
+    let subnets_csv = parsed_subnets.as_ref().map(|v| v.join(","));
     let path = state.excel_path.clone();
     let ip = client_ip(&addr);
     let uid = sess.user_id.clone();
-    {
-        let _guard = state.excel_lock.lock().await;
-        tokio::task::spawn_blocking(move || {
-            storage::set_wifi_gate(&path, enabled);
-            storage::audit(&path, "wifi_gate_toggled", &uid, &ip, &format!("enabled={}", enabled));
-        }).await.unwrap();
-    }
-    (StatusCode::OK, Json(json!({"wifi_gate_enabled": enabled}))).into_response()
+    let default_subnets = state.wifi_subnets.clone();
+    let _guard = state.excel_lock.lock().await;
+    let (wifi_enabled, wifi_name, subnets) = tokio::task::spawn_blocking(move || {
+        storage::set_wifi_config(
+            &path,
+            body.enabled,
+            body.wifi_name.as_deref(),
+            subnets_csv.as_deref(),
+        );
+        storage::audit(&path, "wifi_config_updated", &uid, &ip, "updated wifi settings");
+        let book = storage::open_workbook(&path);
+        storage::get_wifi_config_in_book(&book, &default_subnets)
+    }).await.unwrap();
+    (StatusCode::OK, Json(json!({
+        "wifi_gate_enabled": wifi_enabled,
+        "wifi_name": wifi_name,
+        "wifi_subnets": subnets.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+    }))).into_response()
 }
 
 pub async fn change_password(
@@ -1150,6 +1200,13 @@ mod tests {
         storage::set_wifi_gate(&path, false);
         let book = storage::open_workbook(&path);
         assert!(!storage::is_wifi_gate_enabled_in_book(&book));
+
+        storage::set_wifi_config(&path, Some(true), Some("Campus Lab WiFi"), Some("192.168.50.0/24"));
+        let book2 = storage::open_workbook(&path);
+        let (enabled, name, subs) = storage::get_wifi_config_in_book(&book2, &subnets);
+        assert!(enabled);
+        assert_eq!(name, "Campus Lab WiFi");
+        assert_eq!(subs, vec!["192.168.50.0/24".parse::<ipnet::IpNet>().unwrap()]);
 
         let _ = std::fs::remove_file(&path);
     }

@@ -146,24 +146,41 @@ pub fn rewrite_users(path: &str, users: &[HashMap<String, String>]) {
     let _ = umya_spreadsheet::writer::xlsx::write(&book, path);
 }
 
-pub fn is_wifi_gate_enabled_in_book(book: &umya_spreadsheet::Spreadsheet) -> bool {
+pub fn get_wifi_config_in_book(
+    book: &umya_spreadsheet::Spreadsheet,
+    fallback_subnets: &[ipnet::IpNet],
+) -> (bool, String, Vec<ipnet::IpNet>) {
     let rows = read_rows_from_book(book, "Config");
+    let mut enabled = true;
+    let mut wifi_name = "KI Re WiFi".to_string();
+    let mut subnets: Vec<ipnet::IpNet> = Vec::new();
     for r in &rows {
-        if r.get("key").map(|s| s.as_str()) == Some("wifi_gate_enabled") {
-            let val = r.get("value").map(|s| s.trim().to_lowercase()).unwrap_or_default();
-            return matches!(val.as_str(), "true" | "1" | "yes");
+        let k = r.get("key").map(|s| s.trim()).unwrap_or("");
+        let v = r.get("value").map(|s| s.trim()).unwrap_or("");
+        match k {
+            "wifi_gate_enabled" => enabled = matches!(v.to_lowercase().as_str(), "true" | "1" | "yes"),
+            "wifi_name" if !v.is_empty() => wifi_name = v.to_string(),
+            "wifi_subnets" if !v.is_empty() => {
+                subnets = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            }
+            _ => {}
         }
     }
-    true // default enabled
+    if subnets.is_empty() {
+        subnets = fallback_subnets.to_vec();
+    }
+    (enabled, wifi_name, subnets)
+}
+
+pub fn is_wifi_gate_enabled_in_book(book: &umya_spreadsheet::Spreadsheet) -> bool {
+    get_wifi_config_in_book(book, &[]).0
 }
 
 pub fn is_wifi_gate_enabled(path: &str) -> bool {
     is_wifi_gate_enabled_in_book(&open_workbook(path))
 }
 
-pub fn set_wifi_gate(path: &str, enabled: bool) {
-    ensure_workbook(path);
-    let mut book = umya_spreadsheet::reader::xlsx::read(path).unwrap();
+fn upsert_config_in_book(book: &mut umya_spreadsheet::Spreadsheet, key: &str, val: &str) {
     if book.get_sheet_by_name("Config").is_none() {
         let _ = book.new_sheet("Config");
         let sheet = book.get_sheet_by_name_mut("Config").unwrap();
@@ -172,24 +189,42 @@ pub fn set_wifi_gate(path: &str, enabled: bool) {
     }
     let sheet = book.get_sheet_by_name_mut("Config").unwrap();
     let (_, max_row) = sheet.get_highest_column_and_row();
-    let val_str = if enabled { "true" } else { "false" };
-    let mut found = false;
     for r in 1..=max_row {
-        let key = sheet.get_cell((1, r))
-            .map(|c| c.get_value().to_string())
-            .unwrap_or_default();
-        if key == "wifi_gate_enabled" {
-            sheet.get_cell_mut((2, r)).set_value(val_str);
-            found = true;
-            break;
+        let k = sheet.get_cell((1, r)).map(|c| c.get_value().to_string()).unwrap_or_default();
+        if k == key {
+            sheet.get_cell_mut((2, r)).set_value(val);
+            return;
         }
     }
-    if !found {
-        let new_row = max_row + 1;
-        sheet.get_cell_mut((1, new_row)).set_value("wifi_gate_enabled");
-        sheet.get_cell_mut((2, new_row)).set_value(val_str);
+    let new_row = max_row + 1;
+    sheet.get_cell_mut((1, new_row)).set_value(key);
+    sheet.get_cell_mut((2, new_row)).set_value(val);
+}
+
+pub fn set_wifi_config(
+    path: &str,
+    enabled: Option<bool>,
+    wifi_name: Option<&str>,
+    wifi_subnets: Option<&str>,
+) {
+    let mut book = open_workbook(path);
+    if let Some(en) = enabled {
+        upsert_config_in_book(&mut book, "wifi_gate_enabled", if en { "true" } else { "false" });
     }
-    let _ = umya_spreadsheet::writer::xlsx::write(&book, path);
+    if let Some(name) = wifi_name {
+        let clean = name.trim();
+        if !clean.is_empty() {
+            upsert_config_in_book(&mut book, "wifi_name", &sanitize(clean));
+        }
+    }
+    if let Some(subs) = wifi_subnets {
+        upsert_config_in_book(&mut book, "wifi_subnets", subs.trim());
+    }
+    save_workbook(&book, path);
+}
+
+pub fn set_wifi_gate(path: &str, enabled: bool) {
+    set_wifi_config(path, Some(enabled), None, None);
 }
 
 pub fn seed_users(path: &str) {

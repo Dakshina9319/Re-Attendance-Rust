@@ -18,9 +18,9 @@ WiFi-gated attendance check-in/check-out and domain-scoped reporting portal buil
 
 ### 1. Run the Rust Backend
 ```bash
-WIFI_SUBNET="127.0.0.0/8,10.1.1.0/24" cargo run
+cargo run
 ```
-On first run, if `attendance.xlsx` does not exist, the backend creates it with `Attendance`, `Audit`, `Users`, and `Config` sheets and seeds initial accounts.
+On first run, if `attendance.xlsx` does not exist, the backend creates it with `Attendance`, `Audit`, `Users`, and `Config` sheets and seeds initial accounts. Super Admin can configure the allowed **WiFi Name** and **Network** directly from the **Super Admin Portal** without editing code or restarting.
 
 ### 2. Run the Frontend
 ```bash
@@ -43,11 +43,20 @@ cd frontend && npm run build
 | :--- | :--- | :--- |
 | `PORT` | `5000` | HTTP listen port |
 | `EXCEL_PATH` | `./attendance.xlsx` | Path to workbook file |
-| `WIFI_SUBNET` | `10.1.1.0/24` | Comma-separated allowed CIDRs for KI Re WiFi gate |
+| `WIFI_SUBNET` | Local room network | Fallback allowed CIDRs if not yet configured in Super Admin Portal |
 | `CORS_ORIGIN` | `https://localhost:5173,http://localhost:5173` | Comma-separated allowed browser origins |
 | `COOKIE_SECURE` | `false` | Set `true` when serving backend directly over HTTPS |
 | `SESSION_IDLE_MINUTES` | `15` | Session idle timeout |
 | `COOLDOWN_SECONDS` | `60` | Minimum wait between Check IN and Check OUT |
+
+---
+
+## Dynamic WiFi Configuration (Super Admin Portal)
+
+In **Super Admin → Attendance WiFi Settings**, Super Admin can:
+- Toggle the WiFi attendance gate on/off (backup mode).
+- Set the **Allowed WiFi Name** shown to members (e.g. `KI Re WiFi` or any team/lab WiFi name).
+- Configure allowed networks via **Use My Current WiFi**, **Campus / Private LAN Preset**, or custom CIDRs — persisted in the `Config` sheet (`wifi_gate_enabled`, `wifi_name`, `wifi_subnets`).
 
 ---
 

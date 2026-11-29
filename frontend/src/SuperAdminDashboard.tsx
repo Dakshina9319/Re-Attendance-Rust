@@ -22,12 +22,17 @@ export function SuperAdminDashboard() {
   const [search, setSearch] = useState("");
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importing, setImporting] = useState(false);
+  const [wifiNameInput, setWifiNameInput] = useState("KI Re WiFi");
+  const [wifiSubnetsInput, setWifiSubnetsInput] = useState("");
+  const [savingWifi, setSavingWifi] = useState(false);
 
   const refresh = async () => {
     try {
       const [uRes, cRes] = await Promise.all([api.getUsers(), api.getConfig()]);
       setUsers(uRes.users || []);
       setConfig(cRes);
+      if (cRes.wifi_name) setWifiNameInput(cRes.wifi_name);
+      if (cRes.wifi_subnets?.length) setWifiSubnetsInput(cRes.wifi_subnets.join(", "));
       if (cRes.circles?.length && !newCircle) {
         setNewCircle(cRes.circles[0]);
       }
@@ -46,14 +51,49 @@ export function SuperAdminDashboard() {
     if (!config) return;
     const target = !config.wifi_gate_enabled;
     try {
-      await api.toggleWifi(target);
-      setConfig({ ...config, wifi_gate_enabled: target });
+      const res: any = await api.toggleWifi({ enabled: target });
+      setConfig({ ...config, wifi_gate_enabled: res.wifi_gate_enabled ?? target });
       setStatusMsg({
         kind: "success",
-        text: `Room WiFi gate is now ${target ? "ENABLED (strict 10.1.1.0/24 subnet)" : "DISABLED (backup mode: any network allowed)"}`,
+        text: `WiFi attendance gate is now ${target ? `ENABLED (${wifiNameInput})` : "DISABLED (any network allowed)"}.`,
       });
     } catch (e: any) {
       setStatusMsg({ kind: "error", text: e.message || "Failed to toggle WiFi gate." });
+    }
+  };
+
+  const handleSaveWifiSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!wifiNameInput.trim()) {
+      setStatusMsg({ kind: "error", text: "Please enter a WiFi name." });
+      return;
+    }
+    const subnets = wifiSubnetsInput
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setSavingWifi(true);
+    try {
+      const res: any = await api.toggleWifi({
+        wifi_name: wifiNameInput.trim(),
+        wifi_subnets: subnets,
+      });
+      if (config) {
+        setConfig({
+          ...config,
+          wifi_name: res.wifi_name,
+          wifi_subnets: res.wifi_subnets,
+          wifi_gate_enabled: res.wifi_gate_enabled,
+        });
+      }
+      setStatusMsg({
+        kind: "success",
+        text: `Saved WiFi settings: "${res.wifi_name}" (${(res.wifi_subnets || []).join(", ") || "default"}).`,
+      });
+    } catch (e: any) {
+      setStatusMsg({ kind: "error", text: e.message || "Failed to save WiFi settings." });
+    } finally {
+      setSavingWifi(false);
     }
   };
 
@@ -178,17 +218,17 @@ export function SuperAdminDashboard() {
         </div>
       )}
 
-      {/* WiFi Gate Toggle Card */}
+      {/* WiFi Gate & Network Configuration Card */}
       <div className="ast-card" style={{ marginBottom: "var(--ast-space-lg)" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "12px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "12px", marginBottom: "var(--ast-space-md)" }}>
           <div>
             <h3 style={{ margin: "0 0 4px", fontSize: "1.1rem" }}>
-              Room WiFi Gate (10.1.1.0/24 Subnet Verification)
+              Attendance WiFi Settings ({config?.wifi_name || wifiNameInput})
             </h3>
             <p className="ast-muted" style={{ margin: 0 }}>
               {config?.wifi_gate_enabled
-                ? "Active: Only devices physically connected to room WiFi (wlp0s20f0u13 / 10.1.1.0/24) can check in/out."
-                : "Disabled: Emergency / Backup mode enabled — members can mark attendance from any network."}
+                ? `Active: Only devices connected to ${config?.wifi_name || wifiNameInput} can check in/out.`
+                : "Disabled: Backup mode enabled — members can mark attendance from any network."}
             </p>
           </div>
           <button
@@ -196,9 +236,57 @@ export function SuperAdminDashboard() {
             className={`ast-btn ${config?.wifi_gate_enabled ? "ast-btn-danger" : "ast-btn-success"}`}
             onClick={handleToggleWifi}
           >
-            {config?.wifi_gate_enabled ? "Disable WiFi Gate (Emergency Mode)" : "Enable WiFi Gate (Room Only)"}
+            {config?.wifi_gate_enabled ? "Disable WiFi Gate (Backup Mode)" : "Enable WiFi Gate"}
           </button>
         </div>
+
+        <form onSubmit={handleSaveWifiSettings} style={{ borderTop: "1px solid var(--ast-color-border)", paddingTop: "var(--ast-space-md)" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "12px" }}>
+            <div className="ast-field" style={{ marginBottom: 0 }}>
+              <label htmlFor="wifiNameInput">Allowed WiFi Name (shown to members)</label>
+              <input
+                id="wifiNameInput"
+                className="ast-input"
+                placeholder="e.g. KI Re WiFi"
+                value={wifiNameInput}
+                onChange={(e) => setWifiNameInput(e.target.value)}
+                required
+              />
+            </div>
+            <div className="ast-field" style={{ marginBottom: 0 }}>
+              <label htmlFor="wifiSubnetsInput">Allowed Network CIDRs (comma-separated)</label>
+              <input
+                id="wifiSubnetsInput"
+                className="ast-input"
+                placeholder="e.g. 10.1.1.0/24"
+                value={wifiSubnetsInput}
+                onChange={(e) => setWifiSubnetsInput(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center", marginTop: "12px" }}>
+            <button type="submit" className="ast-btn ast-btn-primary ast-btn-sm" disabled={savingWifi}>
+              {savingWifi ? "Saving…" : "Save WiFi Settings"}
+            </button>
+            {config?.detected_subnet && (
+              <button
+                type="button"
+                className="ast-btn ast-btn-outline ast-btn-sm"
+                onClick={() => setWifiSubnetsInput(config.detected_subnet || "")}
+              >
+                Use My Current WiFi
+              </button>
+            )}
+            <button
+              type="button"
+              className="ast-btn ast-btn-outline ast-btn-sm"
+              onClick={() => setWifiSubnetsInput("10.0.0.0/8, 192.168.0.0/16")}
+            >
+              Campus / Private LAN Preset
+            </button>
+          </div>
+        </form>
       </div>
 
       {/* Upload User Database (.xlsx) Card */}

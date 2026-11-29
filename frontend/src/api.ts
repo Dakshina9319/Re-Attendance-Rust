@@ -34,7 +34,9 @@ export type StatusResponse = {
 
 export type ConfigResponse = {
   wifi_gate_enabled: boolean;
+  wifi_name: string;
   wifi_subnets: string[];
+  detected_subnet?: string;
   circles: string[];
   roles: string[];
 };
@@ -89,17 +91,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ action, password }),
     }),
-  myAttendance: () => request<{ records: AttendanceRecord[]; current_status?: "IN" | "OUT" }>("/attendance/my"),
+  myAttendance: () => request<{ records: AttendanceRecord[]; current_status?: "IN" | "OUT"; wifi_name?: string; wifi_gate_enabled?: boolean }>("/attendance/my"),
   allAttendance: () => request<{ records: AttendanceRecord[] }>("/attendance/all"),
   exportAttendance: () => `${API_BASE}/attendance/export`,
   status: () => request<StatusResponse>("/attendance/status"),
 
   // Management & Config
   getConfig: () => request<ConfigResponse>("/config"),
-  toggleWifi: (enabled: boolean) =>
+  toggleWifi: (payload: boolean | { enabled?: boolean; wifi_name?: string; wifi_subnets?: string[] }) =>
     request("/config/wifi", {
       method: "POST",
-      body: JSON.stringify({ enabled }),
+      body: JSON.stringify(typeof payload === "boolean" ? { enabled: payload } : payload),
     }),
   getUsers: () => request<{ users: User[] }>("/users"),
   importUsers: async (file: File) => {

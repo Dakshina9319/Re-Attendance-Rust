@@ -11,6 +11,8 @@ export function UserDashboard() {
   const [acting, setActing] = useState<"IN" | "OUT" | null>(null);
   const [pendingAction, setPendingAction] = useState<"IN" | "OUT" | null>(null);
   const [verifyPassword, setVerifyPassword] = useState("");
+  const [wifiName, setWifiName] = useState("KI Re WiFi");
+  const [wifiGateEnabled, setWifiGateEnabled] = useState(true);
 
   // Active session timer (how long they have been checked in at Ré)
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
@@ -20,6 +22,8 @@ export function UserDashboard() {
       .then((data: any) => {
         const recs = data.records || [];
         setRecords(recs);
+        if (data.wifi_name) setWifiName(data.wifi_name);
+        if (typeof data.wifi_gate_enabled === "boolean") setWifiGateEnabled(data.wifi_gate_enabled);
         const status = data.current_status || (recs[0]?.action ?? "OUT");
         setCurrentStatus(status);
         if (status === "IN" && recs[0]?.timestamp) {
@@ -85,7 +89,7 @@ export function UserDashboard() {
       } else if (err.status === 401) {
         setStatusMsg({ kind: "error", text: err.body?.error || "Incorrect password. Attendance not recorded." });
       } else if (err.status === 403) {
-        setStatusMsg({ kind: "error", text: "KI Re WiFi is required to check in and check out." });
+        setStatusMsg({ kind: "error", text: err.body?.error || `${wifiName} is required to check in and check out.` });
       } else if (err.status === 409) {
         setStatusMsg({ kind: "error", text: err.body?.error || "Invalid check-in / check-out sequence." });
       } else {
@@ -108,7 +112,10 @@ export function UserDashboard() {
         <div>
           <h1 className="ast-page-title">Give Attendance</h1>
           <p className="ast-muted" style={{ margin: "4px 0 0" }}>
-            {user.research_circle} · Identity Passcode &amp; KI Re WiFi required to check in and check out
+            {user.research_circle} ·{" "}
+            {wifiGateEnabled
+              ? `Identity Passcode & ${wifiName} required to check in and check out`
+              : "Identity Passcode required to check in and check out (WiFi gate disabled)"}
           </p>
         </div>
         <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
