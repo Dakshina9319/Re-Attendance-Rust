@@ -1039,11 +1039,19 @@ pub async fn import_users(
         Ok((users, touched, added, updated, skipped)) => {
             let total = users.len();
             if let Some(fs) = &state.firestore {
-                for u in &touched {
-                    if let Some(uid) = u.get("id") {
-                        let _ = fs.upsert_doc("users", uid, u).await;
+                let mut set = tokio::task::JoinSet::new();
+                for u in touched {
+                    if let Some(uid) = u.get("id").cloned() {
+                        let fs_c = fs.clone();
+                        set.spawn(async move {
+                            let _ = fs_c.upsert_doc("users", &uid, &u).await;
+                        });
+                        if set.len() >= 20 {
+                            let _ = set.join_next().await;
+                        }
                     }
                 }
+                while set.join_next().await.is_some() {}
             } else {
                 let _guard = state.excel_lock.lock().await;
                 tokio::task::spawn_blocking(move || storage::rewrite_users(&path, &users)).await.unwrap();
