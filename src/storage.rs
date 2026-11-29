@@ -233,20 +233,21 @@ pub fn set_wifi_gate(path: &str, enabled: bool) {
     set_wifi_config(path, Some(enabled), None, None);
 }
 
+pub const DEFAULT_SEED_USERS: &[(&str, &str, &str, &str, &str, &str)] = &[
+    ("U_DAKSH", "dakshinamurthy.23tt@kct.ac.in", "Dakshinamurthy", "super_admin", "Management Team", "Daksh@123"),
+    ("U001", "mentor@kct.edu", "Dr. Anita Rao", "mentor", "Bioscience Research Circle", "mentor123"),
+    ("U002", "lead@kct.edu", "Rahul Mehta", "lead", "Textile Research Circle", "lead123"),
+    ("U003", "intern@kct.edu", "Sneha Iyer", "research intern", "Bioscience Research Circle", "intern123"),
+    ("U004", "assoc@kct.edu", "Kiran Das", "research associate", "Management Team", "assoc123"),
+];
+
 pub fn seed_users(path: &str) {
     ensure_workbook(path);
     let users = read_rows(path, "Users");
     if !users.is_empty() {
         return;
     }
-    let defaults = vec![
-        ("U_DAKSH", "dakshinamurthy.23tt@kct.ac.in", "Dakshinamurthy", "super_admin", "Management Team", "Daksh@123"),
-        ("U001", "mentor@kct.edu", "Dr. Anita Rao", "mentor", "Bioscience Research Circle", "mentor123"),
-        ("U002", "lead@kct.edu", "Rahul Mehta", "lead", "Textile Research Circle", "lead123"),
-        ("U003", "intern@kct.edu", "Sneha Iyer", "research intern", "Bioscience Research Circle", "intern123"),
-        ("U004", "assoc@kct.edu", "Kiran Das", "research associate", "Management Team", "assoc123"),
-    ];
-    for (uid, email, name, role, circle, password) in defaults {
+    for (uid, email, name, role, circle, password) in DEFAULT_SEED_USERS {
         let hash = bcrypt::hash(password, bcrypt::DEFAULT_COST).unwrap();
         append_row(path, "Users", &[
             uid.to_string(), email.to_string(), name.to_string(),

@@ -80,14 +80,15 @@ Super Admin can upload an `.xlsx` file from **Super Admin → Upload User Databa
 
 To run **24/7** with **Netlify (HTTPS)** for the frontend and **Render / Railway / Fly.io** for the Rust backend:
 
-### 1. Deploy the Rust Backend (24/7 via `Dockerfile`)
-1. Create a new Web Service from `Dakshina9319/Re-Attendance-Rust` using the included [Dockerfile](Dockerfile) (Docker runtime).
-2. Attach a **Persistent Disk / Volume** mounted at `/data` (so `attendance.xlsx` survives restarts).
-3. Set environment variables on the backend service:
-   - `EXCEL_PATH=/data/attendance.xlsx`
+### 1. Deploy the Rust Backend (24/7 via `Dockerfile` + Firebase Firestore)
+1. In [Firebase Console](https://console.firebase.google.com), create a project → **Firestore Database → Create database** (Production mode, rules can stay locked since the backend authenticates via Service Account).
+2. Go to **Project Settings → Service accounts → Generate new private key** to download the JSON key.
+3. On Render/Railway/Fly.io, create a Web Service from `Dakshina9319/Re-Attendance-Rust` using [Dockerfile](Dockerfile) (Docker runtime).
+4. Set environment variables on the backend service:
+   - `FIREBASE_SERVICE_ACCOUNT_JSON` = *(paste the full JSON key)*
    - `CORS_ORIGIN=https://<your-site>.netlify.app`
-   - `COOKIE_SECURE=true` (when served over HTTPS)
-4. Copy your HTTPS backend URL (e.g. `https://re-attendance-api.onrender.com`).
+   - `COOKIE_SECURE=true`
+5. Copy your HTTPS backend URL (e.g. `https://re-attendance-api.onrender.com`).
 
 ### 2. Deploy Frontend to Netlify (HTTPS)
 1. In [Netlify](https://app.netlify.com), import **`Dakshina9319/Re-Attendance-Rust`** (Netlify auto-reads [netlify.toml](netlify.toml)).

@@ -103,6 +103,148 @@ fn current_status_from_rows(rows: &[HashMap<String, String>], user_id: &str) -> 
         .unwrap_or_else(|| "OUT".to_string())
 }
 
+fn parse_wifi_config_rows(
+    rows: &[HashMap<String, String>],
+    fallback: &[ipnet::IpNet],
+) -> (bool, String, Vec<ipnet::IpNet>) {
+    let mut enabled = true;
+    let mut wifi_name = "KI Re WiFi".to_string();
+    let mut subnets: Vec<ipnet::IpNet> = Vec::new();
+    for r in rows {
+        let k = r.get("key").map(|s| s.trim()).unwrap_or("");
+        let v = r.get("value").map(|s| s.trim()).unwrap_or("");
+        match k {
+            "wifi_gate_enabled" => enabled = matches!(v.to_lowercase().as_str(), "true" | "1" | "yes"),
+            "wifi_name" if !v.is_empty() => wifi_name = v.to_string(),
+            "wifi_subnets" if !v.is_empty() => {
+                subnets = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            }
+            _ => {}
+        }
+    }
+    if subnets.is_empty() {
+        subnets = fallback.to_vec();
+    }
+    (enabled, wifi_name, subnets)
+}
+
+async fn db_audit(state: &AppState, event: &str, uid: &str, ip: &str, reason: &str) {
+    if let Some(fs) = &state.firestore {
+        let mut m = HashMap::new();
+        m.insert("timestamp".into(), Utc::now().to_rfc3339());
+        m.insert("event".into(), event.into());
+        m.insert("user_id".into(), uid.into());
+        m.insert("ip_address".into(), ip.into());
+        m.insert("reason".into(), reason.into());
+        let _ = fs.create_doc("audit", &m).await;
+    } else {
+        let p = state.excel_path.clone();
+        let (e, u, i, r) = (event.to_string(), uid.to_string(), ip.to_string(), reason.to_string());
+        let _g = state.excel_lock.lock().await;
+        tokio::task::spawn_blocking(move || storage::audit(&p, &e, &u, &i, &r)).await.ok();
+    }
+}
+
+async fn db_read_users(state: &AppState) -> Vec<HashMap<String, String>> {
+    if let Some(fs) = &state.firestore {
+        fs.list_collection("users").await.unwrap_or_default()
+    } else {
+        let p = state.excel_path.clone();
+        let _g = state.excel_lock.lock().await;
+        tokio::task::spawn_blocking(move || storage::read_rows(&p, "Users")).await.unwrap()
+    }
+}
+
+async fn db_upsert_user(state: &AppState, user: &HashMap<String, String>) {
+    if let Some(fs) = &state.firestore {
+        if let Some(uid) = user.get("id") {
+            let _ = fs.upsert_doc("users", uid, user).await;
+        }
+    } else {
+        let p = state.excel_path.clone();
+        let u = user.clone();
+        let _g = state.excel_lock.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let mut users = storage::read_rows(&p, "Users");
+            let uid = u.get("id").cloned().unwrap_or_default();
+            if let Some(ex) = users.iter_mut().find(|x| x.get("id").map(|s| s.as_str()) == Some(&uid)) {
+                *ex = u;
+            } else {
+                users.push(u);
+            }
+            storage::rewrite_users(&p, &users);
+        }).await.unwrap();
+    }
+}
+
+async fn db_read_attendance(state: &AppState) -> Vec<HashMap<String, String>> {
+    if let Some(fs) = &state.firestore {
+        fs.list_collection("attendance").await.unwrap_or_default()
+    } else {
+        let p = state.excel_path.clone();
+        let _g = state.excel_lock.lock().await;
+        tokio::task::spawn_blocking(move || storage::read_rows(&p, "Attendance")).await.unwrap()
+    }
+}
+
+async fn db_get_wifi_config(state: &AppState) -> (bool, String, Vec<ipnet::IpNet>) {
+    if let Some(fs) = &state.firestore {
+        let rows = fs.list_collection("config").await.unwrap_or_default();
+        parse_wifi_config_rows(&rows, &state.wifi_subnets)
+    } else {
+        let p = state.excel_path.clone();
+        let def = state.wifi_subnets.clone();
+        let _g = state.excel_lock.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let book = storage::open_workbook(&p);
+            storage::get_wifi_config_in_book(&book, &def)
+        }).await.unwrap()
+    }
+}
+
+async fn db_set_wifi_config(
+    state: &AppState,
+    enabled: Option<bool>,
+    wifi_name: Option<&str>,
+    subnets_csv: Option<&str>,
+) -> (bool, String, Vec<ipnet::IpNet>) {
+    if let Some(fs) = &state.firestore {
+        if let Some(en) = enabled {
+            let mut m = HashMap::new();
+            m.insert("key".into(), "wifi_gate_enabled".into());
+            m.insert("value".into(), if en { "true".into() } else { "false".into() });
+            let _ = fs.upsert_doc("config", "wifi_gate_enabled", &m).await;
+        }
+        if let Some(name) = wifi_name {
+            let clean = name.trim();
+            if !clean.is_empty() {
+                let mut m = HashMap::new();
+                m.insert("key".into(), "wifi_name".into());
+                m.insert("value".into(), clean.into());
+                let _ = fs.upsert_doc("config", "wifi_name", &m).await;
+            }
+        }
+        if let Some(subs) = subnets_csv {
+            let mut m = HashMap::new();
+            m.insert("key".into(), "wifi_subnets".into());
+            m.insert("value".into(), subs.trim().into());
+            let _ = fs.upsert_doc("config", "wifi_subnets", &m).await;
+        }
+        db_get_wifi_config(state).await
+    } else {
+        let p = state.excel_path.clone();
+        let def = state.wifi_subnets.clone();
+        let wn = wifi_name.map(|s| s.to_string());
+        let sc = subnets_csv.map(|s| s.to_string());
+        let _g = state.excel_lock.lock().await;
+        tokio::task::spawn_blocking(move || {
+            storage::set_wifi_config(&p, enabled, wn.as_deref(), sc.as_deref());
+            let book = storage::open_workbook(&p);
+            storage::get_wifi_config_in_book(&book, &def)
+        }).await.unwrap()
+    }
+}
+
 fn cooldown_ok_from_rows(rows: &[HashMap<String, String>], user_id: &str, cooldown_secs: i64) -> (bool, String) {
     let mut user_rows: Vec<_> = rows.iter()
         .filter(|r| r.get("user_id").map(|s| s.as_str()) == Some(user_id)
@@ -212,42 +354,30 @@ pub async fn login(
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": "Too many attempts"}))).into_response();
     }
 
-    let path = state.excel_path.clone();
+    let users = db_read_users(&state).await;
     let email_c = email.clone();
     let password_c = password.clone();
-    let result = {
-        let _guard = state.excel_lock.lock().await;
-        tokio::task::spawn_blocking(move || {
-            let users = storage::read_rows(&path, "Users");
-            let ident = email_c.to_lowercase();
-            let user = users.into_iter().find(|u| {
-                u.get("email").map(|s| s.trim().to_lowercase()) == Some(ident.clone())
-                || u.get("id").map(|s| s.trim().to_lowercase()) == Some(ident.clone())
-            });
+    let (user, password_ok) = tokio::task::spawn_blocking(move || {
+        let ident = email_c.to_lowercase();
+        let user = users.into_iter().find(|u| {
+            u.get("email").map(|s| s.trim().to_lowercase()) == Some(ident.clone())
+            || u.get("id").map(|s| s.trim().to_lowercase()) == Some(ident.clone())
+        });
 
-            // Constant-time: always run bcrypt
-            let dummy = "$2b$12$dummydummydummydummydu.dummydummydummydummydummydummy12";
-            let stored = user.as_ref()
-                .and_then(|u| u.get("password_hash"))
-                .map(|s| s.as_str())
-                .unwrap_or(dummy);
-            let password_ok = bcrypt::verify(&password_c, stored).unwrap_or(false);
+        // Constant-time: always run bcrypt
+        let dummy = "$2b$12$dummydummydummydummydu.dummydummydummydummydummydummy12";
+        let stored = user.as_ref()
+            .and_then(|u| u.get("password_hash"))
+            .map(|s| s.as_str())
+            .unwrap_or(dummy);
+        let password_ok = bcrypt::verify(&password_c, stored).unwrap_or(false);
 
-            (user, password_ok)
-        }).await.unwrap()
-    };
-
-    let (user, password_ok) = result;
+        (user, password_ok)
+    }).await.unwrap();
 
     if user.is_none() || !password_ok {
         let uid = user.as_ref().and_then(|u| u.get("id")).cloned().unwrap_or_default();
-        let path = state.excel_path.clone();
-        let ip_c = ip.clone();
-        let email_c = email.clone();
-        let _guard = state.excel_lock.lock().await;
-        tokio::task::spawn_blocking(move || {
-            storage::audit(&path, "login_fail", &uid, &ip_c, &format!("bad credentials for {}", email_c));
-        }).await.ok();
+        db_audit(&state, "login_fail", &uid, &ip, &format!("bad credentials for {}", email)).await;
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Invalid credentials"}))).into_response();
     }
 
@@ -293,16 +423,7 @@ pub async fn login(
     }
     cookies.add(cookie);
 
-    let path = state.excel_path.clone();
-    let ip_c = ip.clone();
-    let uid_c = uid.clone();
-    let role_c = role.clone();
-    {
-        let _guard = state.excel_lock.lock().await;
-        tokio::task::spawn_blocking(move || {
-            storage::audit(&path, "login_ok", &uid_c, &ip_c, &format!("role={}", role_c));
-        }).await.ok();
-    }
+    db_audit(&state, "login_ok", &uid, &ip, &format!("role={}", role)).await;
 
     (StatusCode::OK, Json(json!({
         "user": {
@@ -320,14 +441,12 @@ pub async fn logout(
     let ip = client_ip(&addr);
     if let Some(c) = cookies.get("sid") {
         let sid = c.value().to_string();
-        let mut sessions = state.sessions.write().await;
-        if let Some(info) = sessions.remove(&sid) {
-            drop(sessions);
-            let path = state.excel_path.clone();
-            let _guard = state.excel_lock.lock().await;
-            tokio::task::spawn_blocking(move || {
-                storage::audit(&path, "logout", &info.user_id, &ip, "user logged out");
-            }).await.ok();
+        let info = {
+            let mut sessions = state.sessions.write().await;
+            sessions.remove(&sid)
+        };
+        if let Some(info) = info {
+            db_audit(&state, "logout", &info.user_id, &ip, "user logged out").await;
         }
     }
     cookies.remove(Cookie::from("sid"));
@@ -342,14 +461,12 @@ pub async fn me_handler(
         Ok(s) => s,
         Err(e) => return e.into_response(),
     };
-    let path = state.excel_path.clone();
     let uid = sess.user_id.clone();
-    let user = {
-        let _guard = state.excel_lock.lock().await;
-        tokio::task::spawn_blocking(move || {
-            storage::read_rows(&path, "Users").into_iter()
-                .find(|u| u.get("id").map(|s| s.as_str()) == Some(&uid))
-        }).await.unwrap()
+    let user = if let Some(fs) = &state.firestore {
+        fs.get_doc("users", &uid).await.ok().flatten()
+    } else {
+        db_read_users(&state).await.into_iter()
+            .find(|u| u.get("id").map(|s| s.as_str()) == Some(&uid))
     };
 
     match user {
@@ -389,6 +506,57 @@ pub async fn mark_attendance(
     let p = state.excel_path.clone();
     let uid_c = sess.user_id.clone();
     let cooldown = state.cooldown_seconds;
+
+    if let Some(fs) = &state.firestore {
+        let (wifi_enabled, wifi_name, allowed_subnets) = db_get_wifi_config(&state).await;
+        if wifi_enabled && !in_wifi(&ip, &allowed_subnets) {
+            return (StatusCode::FORBIDDEN, Json(json!({"error": format!("{} is required to check in and check out.", wifi_name)}))).into_response();
+        }
+        let user_doc = fs.get_doc("users", &uid_c).await.ok().flatten();
+        let stored_hash = user_doc.as_ref().and_then(|u| u.get("password_hash")).cloned().unwrap_or_default();
+        let pw_ok = tokio::task::spawn_blocking(move || {
+            bcrypt::verify(&password, &stored_hash).unwrap_or(false)
+        }).await.unwrap();
+        if !pw_ok {
+            db_audit(&state, "attendance_fail", &uid_c, &ip, "identity password mismatch").await;
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Incorrect password. Attendance not recorded."}))).into_response();
+        }
+
+        let att_rows = fs.query_eq("attendance", "user_id", &uid_c).await.unwrap_or_default();
+        let (ok, reason) = cooldown_ok_from_rows(&att_rows, &uid_c, cooldown);
+        if !ok {
+            return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": reason, "retry_after": cooldown}))).into_response();
+        }
+        let status = current_status_from_rows(&att_rows, &uid_c);
+        if action == status {
+            let msg = if action == "IN" { "Already IN. Check out first." } else { "Already OUT. Check in first." };
+            return (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response();
+        }
+
+        let now = Utc::now();
+        let ts = now.to_rfc3339();
+        let row_id = format!("rec-{}-{}", now.timestamp_millis(), &uuid::Uuid::new_v4().to_string()[..6]);
+        let mut rec = HashMap::new();
+        rec.insert("id".into(), row_id.clone());
+        rec.insert("timestamp".into(), ts.clone());
+        rec.insert("user_id".into(), uid_c.clone());
+        rec.insert("name".into(), sess.name.clone());
+        rec.insert("role".into(), sess.role.clone());
+        rec.insert("research_circle".into(), sess.circle.clone());
+        rec.insert("action".into(), action.clone());
+        rec.insert("ip_address".into(), ip.clone());
+        rec.insert("status".into(), "OK".into());
+        if let Err(e) = fs.upsert_doc("attendance", &row_id, &rec).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response();
+        }
+        db_audit(&state, "attendance_ok", &uid_c, &ip, &format!("action={}", action)).await;
+        return (StatusCode::OK, Json(json!({
+            "id": row_id, "timestamp": ts, "user_id": uid_c,
+            "name": sess.name, "role": sess.role,
+            "research_circle": sess.circle,
+            "action": action, "ip_address": ip, "status": "OK",
+        }))).into_response();
+    }
 
     // 1. Read WiFi config & user's password hash under lock, then release lock before bcrypt
     let precheck = {
@@ -481,28 +649,26 @@ pub async fn my_attendance(
         Ok(s) => s,
         Err(e) => return e.into_response(),
     };
-    let path = state.excel_path.clone();
     let uid = sess.user_id.clone();
-    let default_subnets = state.wifi_subnets.clone();
-    let _guard = state.excel_lock.lock().await;
-    let result = tokio::task::spawn_blocking(move || {
-        let book = storage::open_workbook(&path);
-        let (wifi_enabled, wifi_name, _) = storage::get_wifi_config_in_book(&book, &default_subnets);
-        let mut rows = storage::read_rows_from_book(&book, "Attendance");
-        rows.retain(|r| r.get("user_id").map(|s| s.as_str()) == Some(&uid));
-        rows.sort_by(|a, b| {
-            let ta = a.get("timestamp").cloned().unwrap_or_default();
-            let tb = b.get("timestamp").cloned().unwrap_or_default();
-            tb.cmp(&ta)
-        });
-        let status = current_status_from_rows(&rows, &uid);
-        (rows, status, wifi_name, wifi_enabled)
-    }).await.unwrap();
+    let (wifi_enabled, wifi_name, _) = db_get_wifi_config(&state).await;
+    let mut rows = if let Some(fs) = &state.firestore {
+        fs.query_eq("attendance", "user_id", &uid).await.unwrap_or_default()
+    } else {
+        db_read_attendance(&state).await.into_iter()
+            .filter(|r| r.get("user_id").map(|s| s.as_str()) == Some(&uid))
+            .collect()
+    };
+    rows.sort_by(|a, b| {
+        let ta = a.get("timestamp").cloned().unwrap_or_default();
+        let tb = b.get("timestamp").cloned().unwrap_or_default();
+        tb.cmp(&ta)
+    });
+    let status = current_status_from_rows(&rows, &uid);
     (StatusCode::OK, Json(json!({
-        "records": result.0,
-        "current_status": result.1,
-        "wifi_name": result.2,
-        "wifi_gate_enabled": result.3,
+        "records": rows,
+        "current_status": status,
+        "wifi_name": wifi_name,
+        "wifi_gate_enabled": wifi_enabled,
     }))).into_response()
 }
 
@@ -516,25 +682,20 @@ pub async fn all_attendance(
     };
     let global = has_global_attendance_access(&sess);
     let user_circle = sess.circle.trim().to_lowercase();
-    let path = state.excel_path.clone();
-    let _guard = state.excel_lock.lock().await;
-    let result = tokio::task::spawn_blocking(move || {
-        let mut rows = storage::read_rows(&path, "Attendance");
-        if !global {
-            rows.retain(|r| {
-                r.get("research_circle")
-                    .map(|s| s.trim().to_lowercase() == user_circle)
-                    .unwrap_or(false)
-            });
-        }
-        rows.sort_by(|a, b| {
-            let ta = a.get("timestamp").cloned().unwrap_or_default();
-            let tb = b.get("timestamp").cloned().unwrap_or_default();
-            tb.cmp(&ta)
+    let mut rows = db_read_attendance(&state).await;
+    if !global {
+        rows.retain(|r| {
+            r.get("research_circle")
+                .map(|s| s.trim().to_lowercase() == user_circle)
+                .unwrap_or(false)
         });
-        rows
-    }).await.unwrap();
-    (StatusCode::OK, Json(json!({"records": result}))).into_response()
+    }
+    rows.sort_by(|a, b| {
+        let ta = a.get("timestamp").cloned().unwrap_or_default();
+        let tb = b.get("timestamp").cloned().unwrap_or_default();
+        tb.cmp(&ta)
+    });
+    (StatusCode::OK, Json(json!({"records": rows}))).into_response()
 }
 
 pub async fn export_attendance(
@@ -545,9 +706,10 @@ pub async fn export_attendance(
         Ok(s) => s,
         Err(e) => return e.into_response(),
     };
-    let path = state.excel_path.clone();
-    let _guard = state.excel_lock.lock().await;
-    if has_global_attendance_access(&sess) {
+    let global = has_global_attendance_access(&sess);
+    if global && state.firestore.is_none() {
+        let path = state.excel_path.clone();
+        let _guard = state.excel_lock.lock().await;
         return match tokio::fs::read(&path).await {
             Ok(bytes) => {
                 let headers = [
@@ -561,13 +723,15 @@ pub async fn export_attendance(
     }
 
     let user_circle = sess.circle.trim().to_lowercase();
-    let bytes = tokio::task::spawn_blocking(move || {
-        let mut rows = storage::read_rows(&path, "Attendance");
+    let mut rows = db_read_attendance(&state).await;
+    if !global {
         rows.retain(|r| {
             r.get("research_circle")
                 .map(|s| s.trim().to_lowercase() == user_circle)
                 .unwrap_or(false)
         });
+    }
+    let bytes = tokio::task::spawn_blocking(move || {
         let mut book = umya_spreadsheet::new_file();
         book.get_sheet_mut(&0).unwrap().set_name("Attendance");
         let sheet = book.get_sheet_by_name_mut("Attendance").unwrap();
@@ -586,9 +750,11 @@ pub async fn export_attendance(
         buf.into_inner()
     }).await.unwrap();
 
+    let fname = if global { "attendance.xlsx" } else { "team_attendance.xlsx" };
+    let disp = format!("attachment; filename=\"{}\"", fname);
     let headers = [
-        (axum::http::header::CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-        (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"team_attendance.xlsx\""),
+        (axum::http::header::CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string()),
+        (axum::http::header::CONTENT_DISPOSITION, disp),
     ];
     (headers, bytes).into_response()
 }
@@ -603,66 +769,62 @@ pub async fn attendance_status(
     };
     let global = has_global_attendance_access(&sess);
     let user_circle = sess.circle.trim().to_lowercase();
-    let path = state.excel_path.clone();
-    let _guard = state.excel_lock.lock().await;
-    let result = tokio::task::spawn_blocking(move || {
-        let rows = storage::read_rows(&path, "Attendance");
-        let mut by_user: HashMap<String, Vec<HashMap<String, String>>> = HashMap::new();
-        for r in rows {
-            if r.get("status").map(|s| s.as_str()) != Some("OK") { continue; }
-            if !global {
-                let matches_circle = r.get("research_circle")
-                    .map(|s| s.trim().to_lowercase() == user_circle)
-                    .unwrap_or(false);
-                if !matches_circle { continue; }
-            }
-            let uid = r.get("user_id").cloned().unwrap_or_default();
-            by_user.entry(uid).or_default().push(r);
+    let rows = db_read_attendance(&state).await;
+    let all_users = if global { db_read_users(&state).await } else { vec![] };
+
+    let mut by_user: HashMap<String, Vec<HashMap<String, String>>> = HashMap::new();
+    for r in rows {
+        if r.get("status").map(|s| s.as_str()) != Some("OK") { continue; }
+        if !global {
+            let matches_circle = r.get("research_circle")
+                .map(|s| s.trim().to_lowercase() == user_circle)
+                .unwrap_or(false);
+            if !matches_circle { continue; }
         }
+        let uid = r.get("user_id").cloned().unwrap_or_default();
+        by_user.entry(uid).or_default().push(r);
+    }
 
-        // Map lowercased circle -> canonical display name
-        let mut canonical_names: HashMap<String, String> = HashMap::new();
-        let mut present: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut canonical_names: HashMap<String, String> = HashMap::new();
+    let mut present: HashMap<String, Vec<Value>> = HashMap::new();
 
-        if global {
-            for u in storage::read_rows(&path, "Users") {
-                let raw = u.get("research_circle").map(|s| s.trim()).unwrap_or("");
-                if !raw.is_empty() {
-                    let key = raw.to_lowercase();
-                    let label = canonical_names.entry(key).or_insert_with(|| raw.to_string()).clone();
-                    present.entry(label).or_default();
-                }
-            }
-        } else if !sess.circle.trim().is_empty() {
-            let label = sess.circle.trim().to_string();
-            canonical_names.insert(user_circle.clone(), label.clone());
-            present.entry(label).or_default();
-        }
-
-        for (uid, mut recs) in by_user {
-            recs.sort_by(|a, b| {
-                let ta = a.get("timestamp").cloned().unwrap_or_default();
-                let tb = b.get("timestamp").cloned().unwrap_or_default();
-                ta.cmp(&tb)
-            });
-            if let Some(last) = recs.last() {
-                if last.get("action").map(|s| s.as_str()) == Some("IN") {
-                    let raw_circle = last.get("research_circle").map(|s| s.trim()).unwrap_or("");
-                    let raw_circle = if raw_circle.is_empty() { "Unknown" } else { raw_circle };
-                    let key = raw_circle.to_lowercase();
-                    let label = canonical_names.entry(key).or_insert_with(|| raw_circle.to_string()).clone();
-                    present.entry(label).or_default().push(json!({
-                        "user_id": uid,
-                        "name": last.get("name").cloned().unwrap_or_default(),
-                        "role": last.get("role").cloned().unwrap_or_default(),
-                        "last_in": last.get("timestamp").cloned().unwrap_or_default(),
-                    }));
-                }
+    if global {
+        for u in all_users {
+            let raw = u.get("research_circle").map(|s| s.trim()).unwrap_or("");
+            if !raw.is_empty() {
+                let key = raw.to_lowercase();
+                let label = canonical_names.entry(key).or_insert_with(|| raw.to_string()).clone();
+                present.entry(label).or_default();
             }
         }
-        present
-    }).await.unwrap();
-    (StatusCode::OK, Json(json!({"present_per_circle": result}))).into_response()
+    } else if !sess.circle.trim().is_empty() {
+        let label = sess.circle.trim().to_string();
+        canonical_names.insert(user_circle.clone(), label.clone());
+        present.entry(label).or_default();
+    }
+
+    for (uid, mut recs) in by_user {
+        recs.sort_by(|a, b| {
+            let ta = a.get("timestamp").cloned().unwrap_or_default();
+            let tb = b.get("timestamp").cloned().unwrap_or_default();
+            ta.cmp(&tb)
+        });
+        if let Some(last) = recs.last() {
+            if last.get("action").map(|s| s.as_str()) == Some("IN") {
+                let raw_circle = last.get("research_circle").map(|s| s.trim()).unwrap_or("");
+                let raw_circle = if raw_circle.is_empty() { "Unknown" } else { raw_circle };
+                let key = raw_circle.to_lowercase();
+                let label = canonical_names.entry(key).or_insert_with(|| raw_circle.to_string()).clone();
+                present.entry(label).or_default().push(json!({
+                    "user_id": uid,
+                    "name": last.get("name").cloned().unwrap_or_default(),
+                    "role": last.get("role").cloned().unwrap_or_default(),
+                    "last_in": last.get("timestamp").cloned().unwrap_or_default(),
+                }));
+            }
+        }
+    }
+    (StatusCode::OK, Json(json!({"present_per_circle": present}))).into_response()
 }
 
 pub async fn list_users(
@@ -670,14 +832,9 @@ pub async fn list_users(
     cookies: Cookies,
 ) -> impl IntoResponse {
     if let Err(e) = require_super_admin(&cookies, &state).await { return e.into_response(); }
-    let path = state.excel_path.clone();
-    let _guard = state.excel_lock.lock().await;
-    let result = tokio::task::spawn_blocking(move || {
-        let mut users = storage::read_rows(&path, "Users");
-        for u in &mut users { u.remove("password_hash"); }
-        users
-    }).await.unwrap();
-    (StatusCode::OK, Json(json!({"users": result}))).into_response()
+    let mut users = db_read_users(&state).await;
+    for u in &mut users { u.remove("password_hash"); }
+    (StatusCode::OK, Json(json!({"users": users}))).into_response()
 }
 
 pub async fn add_user(
@@ -699,22 +856,17 @@ pub async fn add_user(
     let uid = body.id.unwrap_or_else(|| format!("U{}", Utc::now().timestamp()));
     let password = body.password.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()[..16].to_string());
 
-    let path = state.excel_path.clone();
-    let uid_c = uid.clone();
-    let email_c = email.clone();
-    let name_c = name.clone();
-    let role_c = role.clone();
-    let circle_c = circle.clone();
-    {
-        let _guard = state.excel_lock.lock().await;
-        tokio::task::spawn_blocking(move || {
-            let hash = bcrypt::hash(&password, bcrypt::DEFAULT_COST).unwrap();
-            storage::append_row(&path, "Users", &[
-                uid_c, email_c, name_c, role_c, circle_c,
-                String::new(), "True".to_string(), hash,
-            ]);
-        }).await.unwrap();
-    }
+    let hash = tokio::task::spawn_blocking(move || bcrypt::hash(&password, bcrypt::DEFAULT_COST).unwrap()).await.unwrap();
+    let mut user = HashMap::new();
+    user.insert("id".into(), uid.clone());
+    user.insert("email".into(), email.clone());
+    user.insert("name".into(), name.clone());
+    user.insert("role".into(), role.clone());
+    user.insert("research_circle".into(), circle.clone());
+    user.insert("microsoft_id".into(), String::new());
+    user.insert("active".into(), "True".into());
+    user.insert("password_hash".into(), hash);
+    db_upsert_user(&state, &user).await;
 
     (StatusCode::CREATED, Json(json!({
         "user": {"id": uid, "email": email, "name": name, "role": role, "research_circle": circle, "active": true}
@@ -728,28 +880,19 @@ pub async fn edit_user(
     Json(body): Json<EditUserBody>,
 ) -> impl IntoResponse {
     if let Err(e) = require_super_admin(&cookies, &state).await { return e.into_response(); }
-    let path = state.excel_path.clone();
-    let _guard = state.excel_lock.lock().await;
-    let result = tokio::task::spawn_blocking(move || {
-        let mut users = storage::read_rows(&path, "Users");
-        let u = match users.iter_mut().find(|u| u.get("id").map(|s| s.as_str()) == Some(&uid)) {
-            Some(u) => u,
-            None => return Err(json!({"error": "Not found"})),
-        };
-        if let Some(v) = body.email { u.insert("email".to_string(), v); }
-        if let Some(v) = body.name { u.insert("name".to_string(), v); }
-        if let Some(v) = body.role { u.insert("role".to_string(), v); }
-        if let Some(v) = body.research_circle { u.insert("research_circle".to_string(), v); }
-        if let Some(v) = &body.active { u.insert("active".to_string(), v.to_string()); }
-        let mut out = u.clone();
-        storage::rewrite_users(&path, &users);
-        out.remove("password_hash");
-        Ok(json!({"user": out}))
-    }).await.unwrap();
-    match result {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(v) => (StatusCode::NOT_FOUND, Json(v)).into_response(),
-    }
+    let users = db_read_users(&state).await;
+    let mut u = match users.into_iter().find(|u| u.get("id").map(|s| s.as_str()) == Some(&uid)) {
+        Some(u) => u,
+        None => return (StatusCode::NOT_FOUND, Json(json!({"error": "Not found"}))).into_response(),
+    };
+    if let Some(v) = body.email { u.insert("email".to_string(), v); }
+    if let Some(v) = body.name { u.insert("name".to_string(), v); }
+    if let Some(v) = body.role { u.insert("role".to_string(), v); }
+    if let Some(v) = body.research_circle { u.insert("research_circle".to_string(), v); }
+    if let Some(v) = &body.active { u.insert("active".to_string(), v.to_string()); }
+    db_upsert_user(&state, &u).await;
+    u.remove("password_hash");
+    (StatusCode::OK, Json(json!({"user": u}))).into_response()
 }
 
 pub async fn deactivate_user(
@@ -758,23 +901,14 @@ pub async fn deactivate_user(
     Path(uid): Path<String>,
 ) -> impl IntoResponse {
     if let Err(e) = require_super_admin(&cookies, &state).await { return e.into_response(); }
-    let path = state.excel_path.clone();
-    let _guard = state.excel_lock.lock().await;
-    let result = tokio::task::spawn_blocking(move || {
-        let mut users = storage::read_rows(&path, "Users");
-        let u = match users.iter_mut().find(|u| u.get("id").map(|s| s.as_str()) == Some(&uid)) {
-            Some(u) => u,
-            None => return false,
-        };
-        u.insert("active".to_string(), "False".to_string());
-        storage::rewrite_users(&path, &users);
-        true
-    }).await.unwrap();
-    if result {
-        Json(json!({"ok": true})).into_response()
-    } else {
-        (StatusCode::NOT_FOUND, Json(json!({"error": "Not found"}))).into_response()
-    }
+    let users = db_read_users(&state).await;
+    let mut u = match users.into_iter().find(|u| u.get("id").map(|s| s.as_str()) == Some(&uid)) {
+        Some(u) => u,
+        None => return (StatusCode::NOT_FOUND, Json(json!({"error": "Not found"}))).into_response(),
+    };
+    u.insert("active".to_string(), "False".to_string());
+    db_upsert_user(&state, &u).await;
+    Json(json!({"ok": true})).into_response()
 }
 
 pub async fn import_users(
@@ -797,8 +931,8 @@ pub async fn import_users(
     let all_roles = state.all_roles.clone();
     let default_circle = state.circles.first().cloned().unwrap_or_else(|| "Management Team".to_string());
 
-    let _guard = state.excel_lock.lock().await;
-    let result = tokio::task::spawn_blocking(move || {
+    let existing_users = db_read_users(&state).await;
+    let parsed = tokio::task::spawn_blocking(move || {
         let imported_book = umya_spreadsheet::reader::xlsx::read_reader(std::io::Cursor::new(body), true)
             .map_err(|_| "Invalid .xlsx file")?;
         let sheet_name = if imported_book.get_sheet_by_name("Users").is_some() {
@@ -814,13 +948,13 @@ pub async fn import_users(
         }
 
         let default_hash = bcrypt::hash("Re@2026", bcrypt::DEFAULT_COST).unwrap();
-        let mut users = storage::read_rows(&path, "Users");
+        let mut users = existing_users;
+        let mut touched = Vec::new();
         let mut added = 0usize;
         let mut updated = 0usize;
         let mut skipped = 0usize;
 
         for r in raw_rows {
-            // Case-insensitive header lookup
             let get_ci = |keys: &[&str]| -> String {
                 for (k, v) in &r {
                     let kl = k.trim().to_lowercase();
@@ -881,6 +1015,7 @@ pub async fn import_users(
                 existing.insert("research_circle".into(), circle);
                 existing.insert("active".into(), active);
                 existing.insert("password_hash".into(), pw_hash);
+                touched.push(existing.clone());
                 updated += 1;
             } else {
                 let mut row = HashMap::new();
@@ -892,30 +1027,32 @@ pub async fn import_users(
                 row.insert("microsoft_id".into(), String::new());
                 row.insert("active".into(), active);
                 row.insert("password_hash".into(), pw_hash);
+                touched.push(row.clone());
                 users.push(row);
                 added += 1;
             }
         }
-
-        storage::rewrite_users(&path, &users);
-        storage::audit(
-            &path,
-            "users_imported",
-            &admin_uid,
-            &ip,
-            &format!("added={}, updated={}, skipped={}", added, updated, skipped),
-        );
-        Ok(json!({
-            "ok": true,
-            "added": added,
-            "updated": updated,
-            "skipped": skipped,
-            "total": users.len(),
-        }))
+        Ok((users, touched, added, updated, skipped))
     }).await.unwrap();
 
-    match result {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+    match parsed {
+        Ok((users, touched, added, updated, skipped)) => {
+            let total = users.len();
+            if let Some(fs) = &state.firestore {
+                for u in &touched {
+                    if let Some(uid) = u.get("id") {
+                        let _ = fs.upsert_doc("users", uid, u).await;
+                    }
+                }
+            } else {
+                let _guard = state.excel_lock.lock().await;
+                tokio::task::spawn_blocking(move || storage::rewrite_users(&path, &users)).await.unwrap();
+            }
+            db_audit(&state, "users_imported", &admin_uid, &ip, &format!("added={}, updated={}, skipped={}", added, updated, skipped)).await;
+            (StatusCode::OK, Json(json!({
+                "ok": true, "added": added, "updated": updated, "skipped": skipped, "total": total,
+            }))).into_response()
+        }
         Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response(),
     }
 }
@@ -926,8 +1063,6 @@ pub async fn get_config(
     cookies: Cookies,
 ) -> impl IntoResponse {
     if let Err(e) = require_super_admin(&cookies, &state).await { return e.into_response(); }
-    let path = state.excel_path.clone();
-    let default_subnets = state.wifi_subnets.clone();
     let detected_subnet = match addr.ip() {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -935,11 +1070,7 @@ pub async fn get_config(
         }
         std::net::IpAddr::V6(v6) => format!("{}/64", v6),
     };
-    let _guard = state.excel_lock.lock().await;
-    let (wifi_enabled, wifi_name, subnets) = tokio::task::spawn_blocking(move || {
-        let book = storage::open_workbook(&path);
-        storage::get_wifi_config_in_book(&book, &default_subnets)
-    }).await.unwrap();
+    let (wifi_enabled, wifi_name, subnets) = db_get_wifi_config(&state).await;
     (StatusCode::OK, Json(json!({
         "wifi_gate_enabled": wifi_enabled,
         "wifi_name": wifi_name,
@@ -976,22 +1107,15 @@ pub async fn toggle_wifi(
         None => None,
     };
     let subnets_csv = parsed_subnets.as_ref().map(|v| v.join(","));
-    let path = state.excel_path.clone();
     let ip = client_ip(&addr);
     let uid = sess.user_id.clone();
-    let default_subnets = state.wifi_subnets.clone();
-    let _guard = state.excel_lock.lock().await;
-    let (wifi_enabled, wifi_name, subnets) = tokio::task::spawn_blocking(move || {
-        storage::set_wifi_config(
-            &path,
-            body.enabled,
-            body.wifi_name.as_deref(),
-            subnets_csv.as_deref(),
-        );
-        storage::audit(&path, "wifi_config_updated", &uid, &ip, "updated wifi settings");
-        let book = storage::open_workbook(&path);
-        storage::get_wifi_config_in_book(&book, &default_subnets)
-    }).await.unwrap();
+    let (wifi_enabled, wifi_name, subnets) = db_set_wifi_config(
+        &state,
+        body.enabled,
+        body.wifi_name.as_deref(),
+        subnets_csv.as_deref(),
+    ).await;
+    db_audit(&state, "wifi_config_updated", &uid, &ip, "updated wifi settings").await;
     (StatusCode::OK, Json(json!({
         "wifi_gate_enabled": wifi_enabled,
         "wifi_name": wifi_name,
@@ -1017,30 +1141,23 @@ pub async fn change_password(
     if new_pw.len() < 6 {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "new password must be at least 6 characters"}))).into_response();
     }
-    let path = state.excel_path.clone();
     let uid = sess.user_id.clone();
     let ip = client_ip(&addr);
-    let _guard = state.excel_lock.lock().await;
-    let result = tokio::task::spawn_blocking(move || {
-        let mut users = storage::read_rows(&path, "Users");
-        let u = match users.iter_mut().find(|u| u.get("id").map(|s| s.as_str()) == Some(&uid)) {
-            Some(u) => u,
-            None => return Err("user not found"),
-        };
-        let stored = u.get("password_hash").cloned().unwrap_or_default();
-        if !bcrypt::verify(&old_pw, &stored).unwrap_or(false) {
-            return Err("incorrect current password");
-        }
-        let new_hash = bcrypt::hash(&new_pw, bcrypt::DEFAULT_COST).unwrap();
-        u.insert("password_hash".to_string(), new_hash);
-        storage::rewrite_users(&path, &users);
-        storage::audit(&path, "password_changed", &uid, &ip, "user changed password");
-        Ok(())
-    }).await.unwrap();
-    match result {
-        Ok(()) => Json(json!({"ok": true, "message": "Password changed successfully"})).into_response(),
-        Err(msg) => (StatusCode::UNAUTHORIZED, Json(json!({"error": msg}))).into_response(),
+    let users = db_read_users(&state).await;
+    let mut u = match users.into_iter().find(|u| u.get("id").map(|s| s.as_str()) == Some(&uid)) {
+        Some(u) => u,
+        None => return (StatusCode::UNAUTHORIZED, Json(json!({"error": "user not found"}))).into_response(),
+    };
+    let stored = u.get("password_hash").cloned().unwrap_or_default();
+    let ok = tokio::task::spawn_blocking(move || bcrypt::verify(&old_pw, &stored).unwrap_or(false)).await.unwrap();
+    if !ok {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "incorrect current password"}))).into_response();
     }
+    let new_hash = tokio::task::spawn_blocking(move || bcrypt::hash(&new_pw, bcrypt::DEFAULT_COST).unwrap()).await.unwrap();
+    u.insert("password_hash".to_string(), new_hash);
+    db_upsert_user(&state, &u).await;
+    db_audit(&state, "password_changed", &uid, &ip, "user changed password").await;
+    Json(json!({"ok": true, "message": "Password changed successfully"})).into_response()
 }
 
 pub async fn admin_reset_password(
@@ -1055,27 +1172,19 @@ pub async fn admin_reset_password(
         Err(e) => return e.into_response(),
     };
     let new_pw = body.password.unwrap_or_else(|| "Re@2026".to_string());
-    let path = state.excel_path.clone();
     let ip = client_ip(&addr);
     let admin_uid = sess.user_id.clone();
-    let _guard = state.excel_lock.lock().await;
-    let result = tokio::task::spawn_blocking(move || {
-        let mut users = storage::read_rows(&path, "Users");
-        let u = match users.iter_mut().find(|u| u.get("id").map(|s| s.as_str()) == Some(&uid)) {
-            Some(u) => u,
-            None => return Err("user not found".to_string()),
-        };
-        let name = u.get("name").cloned().unwrap_or_default();
-        let hash = bcrypt::hash(&new_pw, bcrypt::DEFAULT_COST).unwrap();
-        u.insert("password_hash".to_string(), hash);
-        storage::rewrite_users(&path, &users);
-        storage::audit(&path, "admin_password_reset", &admin_uid, &ip, &format!("reset password for {}", uid));
-        Ok(format!("Password reset for {}", name))
-    }).await.unwrap();
-    match result {
-        Ok(msg) => Json(json!({"ok": true, "message": msg})).into_response(),
-        Err(msg) => (StatusCode::NOT_FOUND, Json(json!({"error": msg}))).into_response(),
-    }
+    let users = db_read_users(&state).await;
+    let mut u = match users.into_iter().find(|u| u.get("id").map(|s| s.as_str()) == Some(&uid)) {
+        Some(u) => u,
+        None => return (StatusCode::NOT_FOUND, Json(json!({"error": "user not found"}))).into_response(),
+    };
+    let name = u.get("name").cloned().unwrap_or_default();
+    let hash = tokio::task::spawn_blocking(move || bcrypt::hash(&new_pw, bcrypt::DEFAULT_COST).unwrap()).await.unwrap();
+    u.insert("password_hash".to_string(), hash);
+    db_upsert_user(&state, &u).await;
+    db_audit(&state, "admin_password_reset", &admin_uid, &ip, &format!("reset password for {}", uid)).await;
+    Json(json!({"ok": true, "message": format!("Password reset for {}", name)})).into_response()
 }
 
 pub async fn get_captcha(
@@ -1152,33 +1261,25 @@ pub async fn forgot_password(
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid or expired captcha verification code"}))).into_response();
     }
 
-    let path = state.excel_path.clone();
-    let _guard = state.excel_lock.lock().await;
-    let result = tokio::task::spawn_blocking(move || {
-        let mut users = storage::read_rows(&path, "Users");
-        let ident = login_id.to_lowercase();
-        let u = match users.iter_mut().find(|u| {
-            u.get("email").map(|s| s.trim().to_lowercase()) == Some(ident.clone())
-            || u.get("id").map(|s| s.trim().to_lowercase()) == Some(ident.clone())
-        }) {
-            Some(u) => u,
-            None => return Err((StatusCode::NOT_FOUND, "Account not found for that email or ID")),
-        };
-        if u.get("role").map(|s| s.as_str()) == Some("super_admin") {
-            return Err((StatusCode::FORBIDDEN, "Super Admin password cannot be reset via public portal"));
-        }
-        let uid = u.get("id").cloned().unwrap_or_default();
-        let email = u.get("email").cloned().unwrap_or_default();
-        let hash = bcrypt::hash(&new_pw, bcrypt::DEFAULT_COST).unwrap();
-        u.insert("password_hash".to_string(), hash);
-        storage::rewrite_users(&path, &users);
-        storage::audit(&path, "forgot_password_reset", &uid, &ip, &format!("self password reset with captcha for {}", email));
-        Ok(())
-    }).await.unwrap();
-    match result {
-        Ok(()) => Json(json!({"ok": true, "message": "Password updated successfully! You can now sign in with your new password."})).into_response(),
-        Err((code, msg)) => (code, Json(json!({"error": msg}))).into_response(),
+    let users = db_read_users(&state).await;
+    let ident = login_id.to_lowercase();
+    let mut u = match users.into_iter().find(|u| {
+        u.get("email").map(|s| s.trim().to_lowercase()) == Some(ident.clone())
+        || u.get("id").map(|s| s.trim().to_lowercase()) == Some(ident.clone())
+    }) {
+        Some(u) => u,
+        None => return (StatusCode::NOT_FOUND, Json(json!({"error": "Account not found for that email or ID"}))).into_response(),
+    };
+    if u.get("role").map(|s| s.as_str()) == Some("super_admin") {
+        return (StatusCode::FORBIDDEN, Json(json!({"error": "Super Admin password cannot be reset via public portal"}))).into_response();
     }
+    let uid = u.get("id").cloned().unwrap_or_default();
+    let email = u.get("email").cloned().unwrap_or_default();
+    let hash = tokio::task::spawn_blocking(move || bcrypt::hash(&new_pw, bcrypt::DEFAULT_COST).unwrap()).await.unwrap();
+    u.insert("password_hash".to_string(), hash);
+    db_upsert_user(&state, &u).await;
+    db_audit(&state, "forgot_password_reset", &uid, &ip, &format!("self password reset with captcha for {}", email)).await;
+    Json(json!({"ok": true, "message": "Password updated successfully! You can now sign in with your new password."})).into_response()
 }
 
 #[cfg(test)]
@@ -1256,6 +1357,7 @@ mod tests {
         Arc::new(AppState {
             excel_path,
             excel_lock: Arc::new(tokio::sync::Mutex::new(())),
+            firestore: None,
             wifi_subnets: vec!["127.0.0.0/8".parse().unwrap()],
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             rate_limits: Arc::new(tokio::sync::Mutex::new(HashMap::new())),

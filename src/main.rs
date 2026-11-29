@@ -1,3 +1,4 @@
+pub mod firestore;
 pub mod handlers;
 pub mod storage;
 
@@ -32,6 +33,7 @@ pub struct SessionInfo {
 pub struct AppState {
     pub excel_path: String,
     pub excel_lock: Arc<Mutex<()>>,
+    pub firestore: Option<Arc<firestore::FirestoreClient>>,
     pub wifi_subnets: Vec<ipnet::IpNet>,
     pub sessions: Arc<RwLock<HashMap<String, SessionInfo>>>,
     pub rate_limits: Arc<Mutex<HashMap<String, Vec<DateTime<Utc>>>>>,
@@ -97,10 +99,24 @@ async fn main() {
         "Management Team",
     ].into_iter().map(String::from).collect();
 
+    let firestore = std::env::var("FIREBASE_SERVICE_ACCOUNT_JSON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("FIREBASE_SERVICE_ACCOUNT_PATH")
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+        })
+        .map(|raw| {
+            println!("🔥 Firebase Firestore storage enabled");
+            Arc::new(firestore::FirestoreClient::from_json_str(&raw).expect("Invalid Firebase service account JSON"))
+        });
+
     // ---- app state ----
     let state = Arc::new(AppState {
         excel_path: excel_path.clone(),
         excel_lock: Arc::new(Mutex::new(())),
+        firestore: firestore.clone(),
         wifi_subnets,
         sessions: Arc::new(RwLock::new(HashMap::new())),
         rate_limits: Arc::new(Mutex::new(HashMap::new())),
@@ -115,8 +131,28 @@ async fn main() {
     });
 
     // ---- bootstrap data ----
-    storage::ensure_workbook(&excel_path);
-    storage::seed_users(&excel_path);
+    if let Some(fs) = &firestore {
+        if let Ok(existing) = fs.list_collection("users").await {
+            if existing.is_empty() {
+                for (uid, email, name, role, circle, password) in storage::DEFAULT_SEED_USERS {
+                    let hash = bcrypt::hash(password, bcrypt::DEFAULT_COST).unwrap();
+                    let mut m = HashMap::new();
+                    m.insert("id".into(), (*uid).into());
+                    m.insert("email".into(), (*email).into());
+                    m.insert("name".into(), (*name).into());
+                    m.insert("role".into(), (*role).into());
+                    m.insert("research_circle".into(), (*circle).into());
+                    m.insert("microsoft_id".into(), String::new());
+                    m.insert("active".into(), "True".into());
+                    m.insert("password_hash".into(), hash);
+                    let _ = fs.upsert_doc("users", uid, &m).await;
+                }
+            }
+        }
+    } else {
+        storage::ensure_workbook(&excel_path);
+        storage::seed_users(&excel_path);
+    }
 
     // ---- router ----
     let app = Router::new()
