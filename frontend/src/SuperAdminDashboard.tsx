@@ -20,6 +20,8 @@ export function SuperAdminDashboard() {
   const [editRole, setEditRole] = useState("");
   const [editCircle, setEditCircle] = useState("");
   const [search, setSearch] = useState("");
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importing, setImporting] = useState(false);
 
   const refresh = async () => {
     try {
@@ -104,6 +106,28 @@ export function SuperAdminDashboard() {
     }
   };
 
+  const handleImportUsers = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!importFile) {
+      setStatusMsg({ kind: "error", text: "Please choose an .xlsx file first." });
+      return;
+    }
+    setImporting(true);
+    try {
+      const res = await api.importUsers(importFile);
+      setStatusMsg({
+        kind: "success",
+        text: `Database imported: ${res.added} added, ${res.updated} updated, ${res.skipped} skipped (total ${res.total} users).`,
+      });
+      setImportFile(null);
+      refresh();
+    } catch (err: any) {
+      setStatusMsg({ kind: "error", text: err.message || "Failed to import user database." });
+    } finally {
+      setImporting(false);
+    }
+  };
+
   const handleToggleActive = async (user: User) => {
     const isDeactivating = user.active !== false;
     const actionText = isDeactivating ? "deactivate" : "reactivate";
@@ -175,6 +199,28 @@ export function SuperAdminDashboard() {
             {config?.wifi_gate_enabled ? "Disable WiFi Gate (Emergency Mode)" : "Enable WiFi Gate (Room Only)"}
           </button>
         </div>
+      </div>
+
+      {/* Upload User Database (.xlsx) Card */}
+      <div className="ast-card" style={{ marginBottom: "var(--ast-space-lg)" }}>
+        <h3 style={{ margin: "0 0 6px", fontSize: "1.1rem" }}>
+          Upload User Database (.xlsx)
+        </h3>
+        <p className="ast-muted" style={{ margin: "0 0 12px" }}>
+          Upload an Excel workbook (<code>Users</code> sheet or first sheet) to extract and upsert member accounts.
+          Required columns: <strong>email</strong>, <strong>name</strong>.
+          Optional: <strong>id</strong>, <strong>role</strong> (<code>super_admin</code>, <code>manager</code>, <code>lead</code>, <code>mentor</code>, <code>research associate</code>, <code>research intern</code>, <code>member</code>), <strong>research_circle</strong>, <strong>active</strong> (<code>True</code>/<code>False</code>), <strong>password</strong> (defaults to <code>Re@2026</code>) or <strong>password_hash</strong>.
+        </p>
+        <form onSubmit={handleImportUsers} style={{ display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" }}>
+          <input
+            type="file"
+            accept=".xlsx"
+            onChange={(e) => setImportFile(e.target.files?.[0] || null)}
+          />
+          <button type="submit" className="ast-btn ast-btn-primary ast-btn-sm" disabled={importing || !importFile}>
+            {importing ? "Importing…" : "Upload & Extract Users"}
+          </button>
+        </form>
       </div>
 
       {/* Add New Member Form */}

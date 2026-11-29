@@ -743,6 +743,149 @@ pub async fn deactivate_user(
     }
 }
 
+pub async fn import_users(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    cookies: Cookies,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let sess = match require_super_admin(&cookies, &state).await {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Empty file uploaded"}))).into_response();
+    }
+
+    let path = state.excel_path.clone();
+    let ip = client_ip(&addr);
+    let admin_uid = sess.user_id.clone();
+    let all_roles = state.all_roles.clone();
+    let default_circle = state.circles.first().cloned().unwrap_or_else(|| "Management Team".to_string());
+
+    let _guard = state.excel_lock.lock().await;
+    let result = tokio::task::spawn_blocking(move || {
+        let imported_book = umya_spreadsheet::reader::xlsx::read_reader(std::io::Cursor::new(body), true)
+            .map_err(|_| "Invalid .xlsx file")?;
+        let sheet_name = if imported_book.get_sheet_by_name("Users").is_some() {
+            "Users".to_string()
+        } else {
+            imported_book.get_sheet(&0)
+                .map(|s| s.get_name().to_string())
+                .ok_or("Workbook has no sheets")?
+        };
+        let raw_rows = storage::read_rows_from_book(&imported_book, &sheet_name);
+        if raw_rows.is_empty() {
+            return Err("No user rows found in uploaded sheet");
+        }
+
+        let default_hash = bcrypt::hash("Re@2026", bcrypt::DEFAULT_COST).unwrap();
+        let mut users = storage::read_rows(&path, "Users");
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+
+        for r in raw_rows {
+            // Case-insensitive header lookup
+            let get_ci = |keys: &[&str]| -> String {
+                for (k, v) in &r {
+                    let kl = k.trim().to_lowercase();
+                    if keys.iter().any(|t| *t == kl) {
+                        return v.trim().to_string();
+                    }
+                }
+                String::new()
+            };
+
+            let email = get_ci(&["email", "college_email", "mail"]).to_lowercase();
+            let name = get_ci(&["name", "full_name"]);
+            if email.is_empty() || name.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let uid = {
+                let v = get_ci(&["id", "user_id", "roll", "roll_no"]);
+                if v.is_empty() { format!("U{}", Utc::now().timestamp_micros()) } else { v }
+            };
+            let role = {
+                let v = get_ci(&["role"]).to_lowercase();
+                if all_roles.contains(&v) { v } else { "research intern".to_string() }
+            };
+            let circle = {
+                let v = get_ci(&["research_circle", "circle", "domain", "team"]);
+                if v.is_empty() { default_circle.clone() } else { v }
+            };
+            let active = {
+                let v = get_ci(&["active", "status"]);
+                if matches!(v.to_lowercase().as_str(), "false" | "0" | "inactive" | "no") {
+                    "False".to_string()
+                } else {
+                    "True".to_string()
+                }
+            };
+            let pw_hash = {
+                let h = get_ci(&["password_hash"]);
+                if h.starts_with("$2") {
+                    h
+                } else {
+                    let p = get_ci(&["password"]);
+                    if p.is_empty() {
+                        default_hash.clone()
+                    } else {
+                        bcrypt::hash(&p, bcrypt::DEFAULT_COST).unwrap()
+                    }
+                }
+            };
+
+            if let Some(existing) = users.iter_mut().find(|u| {
+                u.get("id").map(|s| s.trim().eq_ignore_ascii_case(&uid)).unwrap_or(false)
+                    || u.get("email").map(|s| s.trim().eq_ignore_ascii_case(&email)).unwrap_or(false)
+            }) {
+                existing.insert("email".into(), email);
+                existing.insert("name".into(), name);
+                existing.insert("role".into(), role);
+                existing.insert("research_circle".into(), circle);
+                existing.insert("active".into(), active);
+                existing.insert("password_hash".into(), pw_hash);
+                updated += 1;
+            } else {
+                let mut row = HashMap::new();
+                row.insert("id".into(), uid);
+                row.insert("email".into(), email);
+                row.insert("name".into(), name);
+                row.insert("role".into(), role);
+                row.insert("research_circle".into(), circle);
+                row.insert("microsoft_id".into(), String::new());
+                row.insert("active".into(), active);
+                row.insert("password_hash".into(), pw_hash);
+                users.push(row);
+                added += 1;
+            }
+        }
+
+        storage::rewrite_users(&path, &users);
+        storage::audit(
+            &path,
+            "users_imported",
+            &admin_uid,
+            &ip,
+            &format!("added={}, updated={}, skipped={}", added, updated, skipped),
+        );
+        Ok(json!({
+            "ok": true,
+            "added": added,
+            "updated": updated,
+            "skipped": skipped,
+            "total": users.len(),
+        }))
+    }).await.unwrap();
+
+    match result {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response(),
+    }
+}
+
 pub async fn get_config(
     State(state): State<Arc<AppState>>,
     cookies: Cookies,
@@ -1148,6 +1291,47 @@ mod tests {
         ).await.into_response();
         assert_eq!(good.status(), StatusCode::OK);
         assert_eq!(storage::read_rows(&path, "Attendance").len(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_import_users_from_xlsx_bytes() {
+        let path = temp_xlsx_path("import_users");
+        storage::ensure_workbook(&path);
+        let state = make_test_state(path.clone());
+        let now = Utc::now();
+        state.sessions.write().await.insert("sid-sa".into(), SessionInfo {
+            user_id: "U_DAKSH".into(), role: "super_admin".into(),
+            circle: "Management Team".into(), name: "Daksh".into(),
+            email: "daksh@kct.ac.in".into(), created_at: now, last_active: now,
+        });
+
+        let mut upload_book = umya_spreadsheet::new_file();
+        let sheet = upload_book.get_sheet_mut(&0).unwrap();
+        sheet.set_name("Users");
+        for (i, h) in ["id", "email", "name", "role", "research_circle", "password"].iter().enumerate() {
+            sheet.get_cell_mut(((i as u32) + 1, 1)).set_value(*h);
+        }
+        for (i, v) in ["U500", "u500@kct.ac.in", "Member Five", "lead", "Renewable Research Circle", "Pass@500"].iter().enumerate() {
+            sheet.get_cell_mut(((i as u32) + 1, 2)).set_value(*v);
+        }
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        umya_spreadsheet::writer::xlsx::write_writer(&upload_book, &mut cursor).unwrap();
+        let bytes = axum::body::Bytes::from(cursor.into_inner());
+
+        let cookies = Cookies::default();
+        cookies.add(Cookie::new("sid", "sid-sa"));
+        let addr: SocketAddr = "127.0.0.1:34567".parse().unwrap();
+
+        let res = import_users(State(state.clone()), ConnectInfo(addr), cookies, bytes)
+            .await
+            .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let users = storage::read_rows(&path, "Users");
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].get("email").map(|s| s.as_str()), Some("u500@kct.ac.in"));
+        assert_eq!(users[0].get("role").map(|s| s.as_str()), Some("lead"));
 
         let _ = std::fs::remove_file(&path);
     }

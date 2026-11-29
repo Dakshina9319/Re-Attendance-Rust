@@ -136,6 +136,7 @@ async fn main() {
         .route("/attendance/status", axum::routing::get(handlers::attendance_status))
         // Users
         .route("/users", axum::routing::get(handlers::list_users).post(handlers::add_user))
+        .route("/users/import", axum::routing::post(handlers::import_users))
         .route("/users/:uid", axum::routing::patch(handlers::edit_user).delete(handlers::deactivate_user))
         .route("/users/:uid/reset-password", axum::routing::post(handlers::admin_reset_password))
         // Config

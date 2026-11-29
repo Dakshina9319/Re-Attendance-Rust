@@ -102,6 +102,17 @@ export const api = {
       body: JSON.stringify({ enabled }),
     }),
   getUsers: () => request<{ users: User[] }>("/users"),
+  importUsers: async (file: File) => {
+    const res = await fetch(`${API_BASE}/users/import`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      credentials: "include",
+      body: file,
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    return body as { ok: boolean; added: number; updated: number; skipped: number; total: number };
+  },
   addUser: (userData: Partial<User> & { password?: string }) =>
     request("/users", {
       method: "POST",
