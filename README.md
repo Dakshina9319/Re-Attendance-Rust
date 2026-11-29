@@ -76,16 +76,23 @@ Super Admin can upload an `.xlsx` file from **Super Admin → Upload User Databa
 
 ---
 
-## Deploy Frontend to Netlify (HTTPS)
+## 24/7 Cloud Deployment (Rust Backend + Netlify HTTPS Frontend)
 
-Netlify automatically serves the frontend over **HTTPS** (`https://<your-site>.netlify.app`) using [netlify.toml](netlify.toml):
+To run **24/7** with **Netlify (HTTPS)** for the frontend and **Render / Railway / Fly.io** for the Rust backend:
 
-1. In [Netlify](https://app.netlify.com), click **Add new site → Import an existing project** and select **`Dakshina9319/Re-Attendance-Rust`**.
-2. Netlify reads `netlify.toml` automatically (`base = "frontend"`, `command = "npm run build"`, `publish = "dist"`).
-3. Connect the **Rust backend** (running on a persistent server/VPS or campus machine):
-   - **Recommended (same-origin proxy):** Uncomment the `/api/*` redirect in `netlify.toml` with your Rust backend's HTTPS URL (for example, a Cloudflare Tunnel or VPS domain) so session cookies work on all browsers including iOS/Safari.
-   - Run the Rust backend with `CORS_ORIGIN=https://<your-site>.netlify.app` (and `COOKIE_SECURE=true` if terminating HTTPS directly).
-   - Once deployed, log in as **Super Admin** to upload your `.xlsx` user database and configure **Attendance WiFi Settings**.
+### 1. Deploy the Rust Backend (24/7 via `Dockerfile`)
+1. Create a new Web Service from `Dakshina9319/Re-Attendance-Rust` using the included [Dockerfile](Dockerfile) (Docker runtime).
+2. Attach a **Persistent Disk / Volume** mounted at `/data` (so `attendance.xlsx` survives restarts).
+3. Set environment variables on the backend service:
+   - `EXCEL_PATH=/data/attendance.xlsx`
+   - `CORS_ORIGIN=https://<your-site>.netlify.app`
+   - `COOKIE_SECURE=true` (when served over HTTPS)
+4. Copy your HTTPS backend URL (e.g. `https://re-attendance-api.onrender.com`).
+
+### 2. Deploy Frontend to Netlify (HTTPS)
+1. In [Netlify](https://app.netlify.com), import **`Dakshina9319/Re-Attendance-Rust`** (Netlify auto-reads [netlify.toml](netlify.toml)).
+2. Uncomment the `/api/*` redirect in [netlify.toml](netlify.toml) and set `to = "https://<your-backend-url>/:splat"` so `/api/*` proxies same-origin (ensures `SameSite=Lax` login cookies work on all browsers including iOS/Safari).
+3. Log in as **Super Admin** on your Netlify HTTPS URL, upload your `.xlsx` user database in **Upload User Database (.xlsx)**, and configure **Attendance WiFi Settings**.
 
 ---
 

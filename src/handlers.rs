@@ -390,30 +390,53 @@ pub async fn mark_attendance(
     let uid_c = sess.user_id.clone();
     let cooldown = state.cooldown_seconds;
 
+    // 1. Read WiFi config & user's password hash under lock, then release lock before bcrypt
+    let precheck = {
+        let p_read = p.clone();
+        let uid_read = uid_c.clone();
+        let ip_read = ip.clone();
+        let _guard = state.excel_lock.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let book = storage::open_workbook(&p_read);
+            let (wifi_enabled, wifi_name, allowed_subnets) =
+                storage::get_wifi_config_in_book(&book, &default_subnets);
+            if wifi_enabled && !in_wifi(&ip_read, &allowed_subnets) {
+                return Err((StatusCode::FORBIDDEN, json!({"error": format!("{} is required to check in and check out.", wifi_name)})));
+            }
+            let users = storage::read_rows_from_book(&book, "Users");
+            let stored_hash = users.iter()
+                .find(|u| u.get("id").map(|s| s.as_str()) == Some(&uid_read))
+                .and_then(|u| u.get("password_hash"))
+                .cloned()
+                .unwrap_or_default();
+            Ok(stored_hash)
+        }).await.unwrap()
+    };
+    let stored_hash = match precheck {
+        Ok(h) => h,
+        Err((code, val)) => return (code, Json(val)).into_response(),
+    };
+
+    // 2. Run CPU-heavy bcrypt verification in parallel without holding excel_lock
+    let pw_ok = tokio::task::spawn_blocking(move || {
+        bcrypt::verify(&password, &stored_hash).unwrap_or(false)
+    }).await.unwrap();
+
+    if !pw_ok {
+        let p_audit = p.clone();
+        let uid_audit = uid_c.clone();
+        let ip_audit = ip.clone();
+        let _guard = state.excel_lock.lock().await;
+        tokio::task::spawn_blocking(move || {
+            storage::audit(&p_audit, "attendance_fail", &uid_audit, &ip_audit, "identity password mismatch");
+        }).await.ok();
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Incorrect password. Attendance not recorded."}))).into_response();
+    }
+
+    // 3. Acquire excel_lock only for fast cooldown/status check + append + atomic save
     let _guard = state.excel_lock.lock().await;
     let result = tokio::task::spawn_blocking(move || {
         let mut book = storage::open_workbook(&p);
-
-        // 1. WiFi gate
-        let (wifi_enabled, wifi_name, allowed_subnets) = storage::get_wifi_config_in_book(&book, &default_subnets);
-        if wifi_enabled && !in_wifi(&ip, &allowed_subnets) {
-            return Err((StatusCode::FORBIDDEN, json!({"error": format!("{} is required to check in and check out.", wifi_name)})));
-        }
-
-        // 2. Password identity verification
-        let users = storage::read_rows_from_book(&book, "Users");
-        let stored_hash = users.iter()
-            .find(|u| u.get("id").map(|s| s.as_str()) == Some(&uid_c))
-            .and_then(|u| u.get("password_hash"))
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        if !bcrypt::verify(&password, stored_hash).unwrap_or(false) {
-            storage::audit_in_book(&mut book, "attendance_fail", &uid_c, &ip, "identity password mismatch");
-            storage::save_workbook(&book, &p);
-            return Err((StatusCode::UNAUTHORIZED, json!({"error": "Incorrect password. Attendance not recorded."})));
-        }
-
-        // 3. Cooldown & state validation on Attendance rows
         let att_rows = storage::read_rows_from_book(&book, "Attendance");
         let (ok, reason) = cooldown_ok_from_rows(&att_rows, &uid_c, cooldown);
         if !ok {
@@ -1389,6 +1412,58 @@ mod tests {
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].get("email").map(|s| s.as_str()), Some("u500@kct.ac.in"));
         assert_eq!(users[0].get("role").map(|s| s.as_str()), Some("lead"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_100_concurrent_checkins() {
+        let path = temp_xlsx_path("100_concurrent");
+        storage::ensure_workbook(&path);
+        let hash = bcrypt::hash("Re@2026", 4).unwrap();
+        let mut book = storage::open_workbook(&path);
+        let state = make_test_state(path.clone());
+        let now = Utc::now();
+
+        for i in 0..100 {
+            let uid = format!("U{:03}", i);
+            let email = format!("u{:03}@kct.ac.in", i);
+            let name = format!("User {}", i);
+            storage::append_row_to_book(&mut book, "Users", &[
+                uid.clone(), email.clone(), name.clone(),
+                "research intern".into(), "Bioscience Research Circle".into(),
+                "".into(), "True".into(), hash.clone(),
+            ]);
+            state.sessions.write().await.insert(format!("sid-{}", i), SessionInfo {
+                user_id: uid, role: "research intern".into(),
+                circle: "Bioscience Research Circle".into(), name,
+                email, created_at: now, last_active: now,
+            });
+        }
+        storage::save_workbook(&book, &path);
+
+        let mut handles = Vec::with_capacity(100);
+        for i in 0..100 {
+            let st = state.clone();
+            handles.push(tokio::spawn(async move {
+                let cookies = Cookies::default();
+                cookies.add(Cookie::new("sid", format!("sid-{}", i)));
+                let addr: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+                mark_attendance(
+                    State(st),
+                    ConnectInfo(addr),
+                    cookies,
+                    Json(AttendanceBody { action: Some("IN".into()), password: Some("Re@2026".into()) }),
+                ).await.into_response().status()
+            }));
+        }
+
+        for h in handles {
+            assert_eq!(h.await.unwrap(), StatusCode::OK);
+        }
+
+        let rows = storage::read_rows(&path, "Attendance");
+        assert_eq!(rows.len(), 100);
 
         let _ = std::fs::remove_file(&path);
     }

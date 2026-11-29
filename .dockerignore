@@ -1,0 +1,5 @@
+target/
+frontend/
+certs/
+*.xlsx
+.git/

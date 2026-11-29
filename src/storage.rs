@@ -58,7 +58,13 @@ pub fn open_workbook(path: &str) -> umya_spreadsheet::Spreadsheet {
 }
 
 pub fn save_workbook(book: &umya_spreadsheet::Spreadsheet, path: &str) {
-    let _ = umya_spreadsheet::writer::xlsx::write(book, path);
+    let tmp = format!("{}.tmp", path);
+    if umya_spreadsheet::writer::xlsx::write(book, &tmp).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = umya_spreadsheet::writer::xlsx::write(book, path);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 pub fn read_rows_from_book(book: &umya_spreadsheet::Spreadsheet, sheet_name: &str) -> Vec<HashMap<String, String>> {
