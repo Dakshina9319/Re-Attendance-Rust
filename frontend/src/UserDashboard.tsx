@@ -204,6 +204,10 @@ export function UserDashboard() {
         )}
       </div>
 
+      <div style={{ marginTop: "var(--ast-space-lg)", textAlign: "center", fontSize: "0.75rem", color: "var(--ast-color-text-secondary)", opacity: 0.65, userSelect: "none" }}>
+        Texiclo - Fine Solution
+      </div>
+
       {pendingAction && (
         <div className="ast-modal-backdrop" onClick={() => setPendingAction(null)}>
           <div className="ast-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Identity Verification">

@@ -147,21 +147,26 @@ function App() {
               </div>
             </div>
 
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "var(--ast-space-sm)" }}>
-              <button
-                type="button"
-                className="ast-btn ast-btn-outline ast-btn-sm"
-                onClick={() => setShowProfile(false)}
-              >
-                Close
-              </button>
-              <button
-                type="button"
-                className="ast-btn ast-btn-primary ast-btn-sm"
-                onClick={logout}
-              >
-                Sign out
-              </button>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "var(--ast-space-sm)" }}>
+              <span style={{ fontSize: "0.72rem", color: "var(--ast-color-text-secondary)", opacity: 0.75, letterSpacing: "0.02em" }}>
+                Texiclo - Fine Solution
+              </span>
+              <div style={{ display: "flex", gap: "var(--ast-space-sm)" }}>
+                <button
+                  type="button"
+                  className="ast-btn ast-btn-outline ast-btn-sm"
+                  onClick={() => setShowProfile(false)}
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  className="ast-btn ast-btn-primary ast-btn-sm"
+                  onClick={logout}
+                >
+                  Sign out
+                </button>
+              </div>
             </div>
           </div>
         </div>
